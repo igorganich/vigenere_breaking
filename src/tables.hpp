@@ -118,33 +118,73 @@ private:
     std::unordered_map<uint32_t, int> other_;
 };
 
-// Letter trie with child arrays for the largest alphabet.
+// Letter trie, one 64-bit word per node: bits 0-32 are the set of letters that have a child,
+// bits 33-63 the number of the first child.  Nodes are numbered breadth first, so the
+// children of a node are consecutive and in letter order: child x is the first child plus the
+// number of smaller letters in the set.  That takes about 14 bytes per node in all, where a
+// child array for the largest alphabet would take 132.  The root is node 0.
+//
+// Strings are added with insert(); finish() then lays the trie out.  Only insert() works
+// before finish(), and only the lookups after it.
 struct Trie {
-    std::vector<std::array<int, MAX_ALPHA>> ch;     // -1 = no child
-    std::vector<char>                   mark;   // a string inserted into the trie ends here
-    std::vector<int>                    parent;
-    std::vector<char>                   letter;
+    std::vector<uint64_t> node;     // letter set | first child << MASK_BITS
+    std::vector<char>     mark;     // a string inserted into the trie ends here
+    std::vector<int>      parent;   // -1 for the root
+    std::vector<char>     letter;   // the letter leading to the node (internal form)
 
-    Trie() { add_node(-1, 0); }
+    static constexpr int MASK_BITS = 33;
+    static_assert(MAX_ALPHA <= MASK_BITS, "letter set too small for the alphabet");
 
-    int add_node(int par, char c) {
-        std::array<int, MAX_ALPHA> a;
-        a.fill(-1);
-        ch.push_back(a); mark.push_back(0); parent.push_back(par); letter.push_back(c);
-        return (int)ch.size() - 1;
+    Trie() : b_first{-1}, b_next{-1}, b_letter{0}, b_mark{0} {}
+
+    // Child of node u by letter x, or -1.
+    int child(int u, int x) const {
+        const uint64_t w = node[u];
+        if (!((w >> x) & 1)) return -1;
+        return (int)(w >> MASK_BITS) + __builtin_popcountll(w & ((uint64_t{1} << x) - 1));
     }
+    size_t size() const { return node.size(); }
+
     void insert(const std::string& w) {
         int u = 0;
         for (char c : w) {
-            int x = letter_index(c);
-            if (ch[u][x] < 0) { int v = add_node(u, c); ch[u][x] = v; }
-            u = ch[u][x];
+            // children are kept sorted by letter: find c, or the sibling to insert it after
+            int prev = -1, v = b_first[u];
+            while (v >= 0 && letter_index(b_letter[v]) < letter_index(c)) { prev = v; v = b_next[v]; }
+            if (v < 0 || b_letter[v] != c) {
+                const int n = (int)b_first.size();
+                b_first.push_back(-1); b_next.push_back(v); b_letter.push_back(c); b_mark.push_back(0);
+                (prev < 0 ? b_first[u] : b_next[prev]) = n;
+                v = n;
+            }
+            u = v;
         }
-        mark[u] = 1;
+        b_mark[u] = 1;
+    }
+    // Number the nodes breadth first and build the lookup arrays; frees the building lists.
+    void finish() {
+        const size_t n = b_first.size();
+        if ((uint64_t)n >= (uint64_t{1} << (64 - MASK_BITS))) throw std::runtime_error("trie too large");
+        std::vector<int> order{0}, id(n, 0);
+        order.reserve(n);
+        for (size_t i = 0; i < order.size(); i++)
+            for (int c = b_first[order[i]]; c >= 0; c = b_next[c]) { id[c] = (int)order.size(); order.push_back(c); }
+        node.assign(n, 0); mark.assign(n, 0); parent.assign(n, -1); letter.assign(n, 0);
+        for (size_t v = 0; v < n; v++) {
+            const int o = order[v];
+            uint64_t w = b_first[o] >= 0 ? (uint64_t)id[b_first[o]] << MASK_BITS : 0;
+            for (int c = b_first[o]; c >= 0; c = b_next[c]) {
+                w |= uint64_t{1} << letter_index(b_letter[c]);
+                parent[id[c]] = (int)v;
+            }
+            node[v] = w; mark[v] = b_mark[o]; letter[v] = b_letter[o];
+        }
+        std::vector<int>().swap(b_first); std::vector<int>().swap(b_next);
+        std::vector<char>().swap(b_letter); std::vector<char>().swap(b_mark);
     }
     int find(const std::string& w) const {
         int u = 0;
-        for (char c : w) if ((u = ch[u][letter_index(c)]) < 0) return -1;
+        for (char c : w) if ((u = child(u, letter_index(c))) < 0) return -1;
         return u;
     }
     std::string str(int u) const {   // the string spelled from the root to node u
@@ -152,6 +192,10 @@ struct Trie {
         for (; u > 0; u = parent[u]) s += letter[u];
         return {s.rbegin(), s.rend()};
     }
+
+private:
+    std::vector<int>  b_first, b_next;   // while building: first child, next sibling (-1: none)
+    std::vector<char> b_letter, b_mark;
 };
 
 // Word list with frequency ranks and the two tries the search walks.
@@ -230,7 +274,9 @@ inline Dictionary load_dictionary(const std::string& path, const std::vector<std
         d.trie.insert(x);
         for (size_t i = 1; i < x.size(); i++) d.suffixes.insert(x.substr(i));
     }
-    d.node_rank.assign(d.trie.ch.size(), 0);
+    d.trie.finish();
+    d.suffixes.finish();
+    d.node_rank.assign(d.trie.size(), 0);
     for (const auto& [word, rk] : d.rank) {
         int u = d.trie.find(word);
         d.node_rank[u] = rk;

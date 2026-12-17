@@ -140,7 +140,7 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
     const std::string uni_path = txt_dir + "/unigrams.txt";
     const std::string uni_text = read_all(uni_path);
     fnv(fp, uni_text);
-    std::vector<double> count(d.trie.ch.size(), 0);
+    std::vector<double> count(d.trie.size(), 0);
     {
         std::istringstream in(uni_text);
         std::string w;
@@ -165,7 +165,7 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
                                                     "\"; rebuild it with tools/make_ngram_tables.py");
         total += count[u];
     }
-    m.uni.assign(d.trie.ch.size(), 0);
+    m.uni.assign(d.trie.size(), 0);
     for (const auto& w : d.words) {
         int u = d.trie.find(w);
         m.uni[u] = std::log(count[u] / total);
@@ -189,18 +189,18 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
         // Per first word: the count the listed pairs take, and the unigram mass of the words
         // they lead to.  c(w₁) comes from a separate count list, so it is raised if needed
         // to leave at least 5% of the mass for unlisted pairs.
-        std::vector<double> listed(d.trie.ch.size(), 0), listed_p(d.trie.ch.size(), 0);
+        std::vector<double> listed(d.trie.size(), 0), listed_p(d.trie.size(), 0);
         for (const auto& p : list) { listed[p.u] += p.c; listed_p[p.u] += std::exp(m.uni[p.v]); }
-        std::vector<double> c1(d.trie.ch.size(), 0);
+        std::vector<double> c1(d.trie.size(), 0);
         for (size_t u = 0; u < c1.size(); u++) c1[u] = std::max(count[u], listed[u] / 0.95);
         m.pairs.reserve(list.size());
         for (const auto& p : list) m.pairs.put(PairTable::key(p.u, p.v), std::log(p.c / c1[p.u]));
-        m.backoff.assign(d.trie.ch.size(), 0);
+        m.backoff.assign(d.trie.size(), 0);
         for (size_t u = 0; u < c1.size(); u++)
             if (listed[u] > 0) m.backoff[u] = std::log((1 - listed[u] / c1[u]) / (1 - listed_p[u]));
     }
     if (kind == ModelKind::Trigram) {
-        if (d.trie.ch.size() >= (1u << 21)) throw std::runtime_error("trie too large for trigram keys");
+        if (d.trie.size() >= (1u << 21)) throw std::runtime_error("trie too large for trigram keys");
         // Context counts c(w₁ w₂).
         const std::string ctx_path = txt_dir + "/trigram_contexts.txt";
         const std::string ctx_text = read_all(ctx_path);

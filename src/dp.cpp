@@ -2,6 +2,7 @@
 #include "cipher.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <functional>
 #include <mutex>
@@ -85,7 +86,14 @@ struct Problem {
     int                n, kl, T;
     std::vector<int>   len;   // letters per track
     int                A;     // alphabet size
+    std::vector<int>   prefix;   // fixed key letters of the first columns (find_keys)
+    bool allowed(int j, int k) const { return j >= (int)prefix.size() || prefix[j] == k; }
 };
+
+double seconds_since(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
 
 // Successors of one track state after reading letter x (0..2 of them).
 inline int advance(const Dictionary& d, uint64_t s, int x, uint64_t out[2])
@@ -93,12 +101,12 @@ inline int advance(const Dictionary& d, uint64_t s, int x, uint64_t out[2])
     const int u = node_of(s), pend = pend_of(s);
     int k = 0;
     if (mode_of(s) == N) {
-        int v = d.trie.ch[u][x];
+        int v = d.trie.child(u, x);
         if (v < 0) return 0;
         out[k++] = pack(N, v, pend);
         if (d.trie.mark[v]) out[k++] = pack(N, 0, pend);       // end the word here
     } else {
-        int v = d.suffixes.ch[u][x];
+        int v = d.suffixes.child(u, x);
         if (v < 0) return 0;
         out[k++] = pack(S, v, -1);
         if (d.suffixes.mark[v]) out[k++] = pack(N, 0, v);      // close the tail here
@@ -144,18 +152,20 @@ void successors(const Problem& P, const State<M>& s, int j, int key, F&& emit)
         int x = (letter_index(P.cipher[t * P.kl + j]) - key + P.A) % P.A;
         if ((cnt[t] = advance(P.dict, s[t], x, opt[t])) == 0) return;
     }
+    // Every combination of the tracks' options, the last track varying fastest.
     const int last = P.T - 1;
+    const bool last_ends = j == P.len[last] - 1;    // the last track ends at this column
+    int pick[M] = {};
     State<M> out{};
-    std::function<void(int)> rec = [&](int t) {
-        if (t == P.T) {
-            // the last track ends at this column: it must stop at a word boundary
-            if (j == P.len[last] - 1 && (mode_of(out[last]) != N || node_of(out[last]) != 0)) return;
-            emit(out);
-            return;
-        }
-        for (int i = 0; i < cnt[t]; i++) { out[t] = opt[t][i]; rec(t + 1); }
-    };
-    rec(0);
+    for (int t = 0; t < P.T; t++) out[t] = opt[t][0];
+    for (;;) {
+        // a track that ends must stop at a word boundary
+        if (!last_ends || (mode_of(out[last]) == N && node_of(out[last]) == 0)) emit(out);
+        int t = last;
+        while (t >= 0 && ++pick[t] == cnt[t]) { pick[t] = 0; out[t] = opt[t][0]; t--; }
+        if (t < 0) return;
+        out[t] = opt[t][pick[t]];
+    }
 }
 
 template <int M>
@@ -256,10 +266,11 @@ private:
     size_t clean_ = 0;
 };
 
-template <int M>
+template <int M, class Mask>
 size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sink, SearchStats* stats)
 {
     const int T = P.T;
+    auto t0 = std::chrono::steady_clock::now();
 
     // Forward: the distinct states after each column.  Each column is built in two passes
     // over the successors of the previous one: the first collects each track's distinct
@@ -283,7 +294,7 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
         auto each_successor = [&](auto&& fn) {
             for (size_t i = 0; i < prev.size(); i++) {
                 const State<M> s = prev.at(i, T);
-                for (int k = 0; k < P.A; k++) successors<M>(P, s, j, k, fn);
+                for (int k = 0; k < P.A; k++) if (P.allowed(j, k)) successors<M>(P, s, j, k, fn);
             }
         };
         Layer<M> next;
@@ -299,66 +310,121 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
             each_successor([&](const State<M>& o){ codes.add(next.encode(o, T)); });
             next.codes = codes.take();
         }
-        if (stats) stats->peak_states = std::max(stats->peak_states, next.size());
+        if (stats) {
+            stats->peak_states = std::max(stats->peak_states, next.size());
+            stats->column_states.push_back(next.size());
+        }
         if (next.size() == 0) return 0;
         layers.push_back(std::move(next));
     }
-
-    // Backward: which states can still reach an accepted end.
-    const int L = P.kl;
-    auto index = [&](int j, const State<M>& s) { return layers[j].find(s, T); };
-    std::vector<std::vector<char>> live(L + 1);
-    live[L].resize(layers[L].size());
-    parallel_for(layers[L].size(), threads, [&](size_t i){ live[L][i] = accept<M>(P, layers[L].at(i, T)); });
-    for (int j = L - 1; j >= 0; j--) {
-        live[j].assign(layers[j].size(), 0);
-        parallel_for(layers[j].size(), threads, [&](size_t i){
-            const State<M> s = layers[j].at(i, T);
-            for (int k = 0; k < P.A && !live[j][i]; k++)
-                successors<M>(P, s, j, k, [&](const State<M>& o){
-                    long x = index(j + 1, o);
-                    if (x >= 0 && live[j + 1][x]) live[j][i] = 1;
-                });
-        });
+    if (stats) {
+        for (const auto& l : layers) {
+            stats->layer_bytes += l.codes.size() * (sizeof(Code<M>) + sizeof(Mask));   // + its live set
+            for (int t = 0; t < T; t++) stats->layer_bytes += l.track[t].size() * sizeof(uint64_t);
+        }
+        stats->forward_s = seconds_since(t0);
+        t0 = std::chrono::steady_clock::now();
     }
 
-    // Keys: walk key prefixes carrying the set of live states each prefix can be in.
-    // Split by the first key letter into A tasks; each hands its keys to the sink in batches.
-    std::vector<long> start;
-    for (size_t i = 0; i < layers[0].size(); i++) if (live[0][i]) start.push_back((long)i);
-    if (start.empty()) return 0;
+    // Backward: for each state, the letters of the next key letter that lead to a state that
+    // can still reach an accepted end (bit k: letter k).  A state is live if its set is not
+    // empty; in the last column, if it is accepted.  The sets let the walk below skip dead
+    // letters, and read the last key letter straight off them.
+    const int L = P.kl;
+    auto index = [&](int j, const State<M>& s) { return layers[j].find(s, T); };
+    std::vector<char> accepted(layers[L].size());
+    parallel_for(layers[L].size(), threads, [&](size_t i){ accepted[i] = accept<M>(P, layers[L].at(i, T)); });
+    std::vector<std::vector<Mask>> next_ok(L);
+    auto live = [&](int j, long x) { return j == L ? accepted[x] != 0 : next_ok[j][x] != 0; };
+    for (int j = L - 1; j >= 0; j--) {
+        next_ok[j].assign(layers[j].size(), 0);
+        parallel_for(layers[j].size(), threads, [&](size_t i){
+            const State<M> s = layers[j].at(i, T);
+            Mask m = 0;
+            for (int k = 0; k < P.A; k++) {
+                if (!P.allowed(j, k)) continue;
+                successors<M>(P, s, j, k, [&](const State<M>& o){
+                    if ((m >> k) & 1) return;
+                    const long x = index(j + 1, o);
+                    if (x >= 0 && live(j + 1, x)) m |= Mask{1} << k;
+                });
+            }
+            next_ok[j][i] = m;
+        });
+    }
+    if (stats) {
+        stats->backward_s = seconds_since(t0);
+        t0 = std::chrono::steady_clock::now();
+    }
+
+    // Keys: walk key prefixes carrying the set of live states each prefix can be in.  The
+    // prefixes are first expanded breadth first into enough tasks for all threads; each task
+    // hands its keys to the sink in batches.
+    struct Task { int j; uint64_t code; std::vector<long> set; };
+    std::vector<Task> tasks(1, Task{0, 0, {}});
+    for (size_t i = 0; i < layers[0].size(); i++) if (next_ok[0][i]) tasks[0].set.push_back((long)i);
+    if (tasks[0].set.empty()) return 0;
     uint64_t powA[13] = {1};
     for (int i = 1; i <= 12; i++) powA[i] = powA[i - 1] * P.A;
-    std::atomic<size_t> found{0};
-    std::atomic<bool>   over{false};
-    std::function<void(int, const std::vector<long>&, uint64_t, std::vector<uint64_t>&, int)> walk =
-        [&](int j, const std::vector<long>& set_j, uint64_t code, std::vector<uint64_t>& out, int only) {
-        if (j == L) {
-            out.push_back(code);
-            if (++found > limit) over = true;
-            else if (out.size() == SINK_BATCH) { sink(out.data(), out.size()); out.clear(); }
-            return;
-        }
-        for (int k = 0; k < P.A && !over; k++) {
-            if (only >= 0 && k != only) continue;
-            std::vector<long> nx;
-            for (long i : set_j)
-                successors<M>(P, layers[j].at(i, T), j, k, [&](const State<M>& o){
-                    long x = index(j + 1, o);
-                    if (x >= 0 && live[j + 1][x]) nx.push_back(x);
+
+    // The prefixes one letter longer than t, each with its set of states.
+    auto expand = [&](const Task& t, auto&& fn) {
+        Mask any = 0;
+        for (long i : t.set) any |= next_ok[t.j][i];
+        std::vector<long> nx;
+        for (int k = 0; k < P.A; k++) {
+            if (!((any >> k) & 1)) continue;
+            nx.clear();
+            for (long i : t.set) {
+                if (!((next_ok[t.j][i] >> k) & 1)) continue;
+                successors<M>(P, layers[t.j].at(i, T), t.j, k, [&](const State<M>& o){
+                    const long x = index(t.j + 1, o);
+                    if (x >= 0 && live(t.j + 1, x)) nx.push_back(x);
                 });
-            if (nx.empty()) continue;
+            }
             std::sort(nx.begin(), nx.end());
             nx.erase(std::unique(nx.begin(), nx.end()), nx.end());
-            walk(j + 1, nx, code + (uint64_t)k * powA[j], out, -1);
+            if (!fn(k, nx)) return;
         }
     };
-    parallel_for(P.A, threads, [&](size_t k){
+    const size_t want_tasks = (size_t)std::max(1, threads) * 64;
+    while (tasks.size() < want_tasks && tasks[0].j < L - 1) {
+        std::vector<Task> wider;
+        for (const auto& t : tasks)
+            expand(t, [&](int k, const std::vector<long>& nx){
+                wider.push_back(Task{t.j + 1, t.code + (uint64_t)k * powA[t.j], nx});
+                return true;
+            });
+        tasks.swap(wider);
+    }
+
+    std::atomic<size_t> found{0};
+    std::atomic<bool>   over{false};
+    std::function<void(const Task&, std::vector<uint64_t>&)> walk = [&](const Task& t, std::vector<uint64_t>& out) {
+        if (t.j == L - 1) {                 // the last key letter: read off the live sets
+            Mask any = 0;
+            for (long i : t.set) any |= next_ok[t.j][i];
+            for (int k = 0; k < P.A; k++) {
+                if (!((any >> k) & 1)) continue;
+                out.push_back(t.code + (uint64_t)k * powA[t.j]);
+                if (++found > limit) { over = true; return; }
+                if (out.size() == SINK_BATCH) { sink(out.data(), out.size()); out.clear(); }
+            }
+            return;
+        }
+        expand(t, [&](int k, const std::vector<long>& nx){
+            walk(Task{t.j + 1, t.code + (uint64_t)k * powA[t.j], nx}, out);
+            return !over;
+        });
+    };
+    parallel_for(tasks.size(), threads, [&](size_t i){
+        if (over) return;
         std::vector<uint64_t> out;
         out.reserve(SINK_BATCH);
-        walk(0, start, 0, out, (int)k);
+        walk(tasks[i], out);
         if (!over && !out.empty()) sink(out.data(), out.size());
     });
+    if (stats) stats->keys_s = seconds_since(t0);
     if (over) {
         if (stats) stats->over_limit = true;
         return 0;
@@ -366,10 +432,18 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
     return found;
 }
 
+// The live sets need one bit per letter: 32 bits for up to 32 letters, else 64.
+template <int M>
+size_t run(const Problem& P, int threads, size_t limit, const KeySink& sink, SearchStats* stats)
+{
+    return P.A <= 32 ? column_dp<M, uint32_t>(P, threads, limit, sink, stats)
+                     : column_dp<M, uint64_t>(P, threads, limit, sink, stats);
+}
+
 // Short keys split the text into many tracks (2^(T-1) start states) but have a tiny key
 // space, so a brute force over all keys is exact and fast.
 size_t brute_force(const std::string& cipher, int kl, const Dictionary& d, int threads, size_t limit,
-                   const KeySink& sink, SearchStats* stats)
+                   const KeySink& sink, SearchStats* stats, const std::vector<int>& prefix)
 {
     uint64_t total = 1;
     const int A = d.alphabet.size();
@@ -377,6 +451,8 @@ size_t brute_force(const std::string& cipher, int kl, const Dictionary& d, int t
     const int n = (int)cipher.size();
     std::vector<char> ok(total, 0);
     parallel_for(total, threads, [&](size_t code){
+        uint64_t c = code;
+        for (int x : prefix) { if ((int)(c % A) != x) return; c /= A; }
         std::string key = unpack_key(code, kl, A), plain = vig_decrypt(cipher, key, A);
         std::vector<char> reach(n + 1, 0);
         reach[0] = 1;
@@ -384,7 +460,7 @@ size_t brute_force(const std::string& cipher, int kl, const Dictionary& d, int t
             if (!reach[i]) continue;
             int u = 0;
             for (int e = i; e < n; e++) {
-                if ((u = d.trie.ch[u][letter_index(plain[e])]) < 0) break;
+                if ((u = d.trie.child(u, letter_index(plain[e]))) < 0) break;
                 if (d.trie.mark[u]) reach[e + 1] = 1;
             }
         }
@@ -404,23 +480,24 @@ size_t brute_force(const std::string& cipher, int kl, const Dictionary& d, int t
 } // namespace
 
 size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict, int threads,
-                 size_t limit, const KeySink& sink, SearchStats* stats)
+                 size_t limit, const KeySink& sink, SearchStats* stats, const std::vector<int>& prefix)
 {
     const int n = (int)cipher.size();
+    if ((int)prefix.size() > key_len) throw std::invalid_argument("key prefix longer than the key");
     if (key_len <= 4)     // at most 33^4 = 1.2 million keys
-        return brute_force(cipher, key_len, dict, threads, limit, sink, stats);
-    Problem P{cipher, dict, n, key_len, (n + key_len - 1) / key_len, {}, dict.alphabet.size()};
+        return brute_force(cipher, key_len, dict, threads, limit, sink, stats, prefix);
+    Problem P{cipher, dict, n, key_len, (n + key_len - 1) / key_len, {}, dict.alphabet.size(), prefix};
     for (int t = 0; t < P.T; t++) P.len.push_back(std::min(key_len, n - t * key_len));
     switch (P.T) {                       // n <= 25 and key_len >= 5: 2..5 tracks
-        case 2:  return column_dp<2>(P, threads, limit, sink, stats);
-        case 3:  return column_dp<3>(P, threads, limit, sink, stats);
-        case 4:  return column_dp<4>(P, threads, limit, sink, stats);
-        default: return column_dp<5>(P, threads, limit, sink, stats);
+        case 2:  return run<2>(P, threads, limit, sink, stats);
+        case 3:  return run<3>(P, threads, limit, sink, stats);
+        case 4:  return run<4>(P, threads, limit, sink, stats);
+        default: return run<5>(P, threads, limit, sink, stats);
     }
 }
 
 std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
-                                int threads, size_t limit, SearchStats* stats)
+                                int threads, size_t limit, SearchStats* stats, const std::vector<int>& prefix)
 {
     std::vector<uint64_t> keys;
     std::mutex mu;
@@ -428,7 +505,7 @@ std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Di
     find_keys(cipher, key_len, dict, threads, limit, [&](const uint64_t* k, size_t n){
         std::lock_guard<std::mutex> lock(mu);
         keys.insert(keys.end(), k, k + n);
-    }, &st);
+    }, &st, prefix);
     if (stats) *stats = st;
     if (st.over_limit) keys.clear();
     return keys;

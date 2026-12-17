@@ -44,7 +44,7 @@ inline double segment_unigram(const Dictionary& d, const LanguageModel& m, const
         if (dp[i] + m.stray_logp > dp[i + 1]) { dp[i + 1] = dp[i] + m.stray_logp; back[i + 1] = 0; }
         int u = 0;
         for (int e = i; e < n; e++) {
-            if ((u = d.trie.ch[u][letter_index(text[e])]) < 0) break;
+            if ((u = d.trie.child(u, letter_index(text[e]))) < 0) break;
             if (d.trie.mark[u] && dp[i] + m.uni[u] > dp[e + 1]) {
                 dp[e + 1] = dp[i] + m.uni[u];
                 back[e + 1] = e + 1 - i;
@@ -82,7 +82,7 @@ inline double segment_bigram(const Dictionary& d, const LanguageModel& m, const 
         first[i] = (int)spans.size();
         int u = 0;
         for (int e = i; e < n; e++) {
-            if ((u = d.trie.ch[u][letter_index(text[e])]) < 0) break;
+            if ((u = d.trie.child(u, letter_index(text[e]))) < 0) break;
             if (d.trie.mark[u]) spans.push_back({i, e + 1, u});
         }
     }
@@ -158,7 +158,7 @@ inline double segment_trigram(const Dictionary& d, const LanguageModel& m, const
         first[i] = (int)spans.size();
         int u = 0;
         for (int e = i; e < n; e++) {
-            if ((u = d.trie.ch[u][letter_index(text[e])]) < 0) break;
+            if ((u = d.trie.child(u, letter_index(text[e]))) < 0) break;
             if (d.trie.mark[u]) spans.push_back({i, e + 1, u});
         }
     }

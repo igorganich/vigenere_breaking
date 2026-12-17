@@ -6,6 +6,7 @@ HDRS     = src/tables.hpp src/model.hpp src/cipher.hpp src/dp.hpp src/index.hpp 
 BIN      = bin/vigenere
 TEST_BIN = bin/test_dp
 TEST_LM  = bin/test_gpt2
+COST_BIN = bin/search_cost
 
 all: bin $(BIN)
 
@@ -21,8 +22,11 @@ $(TEST_BIN): tests/test_dp.cpp $(SRCS) $(HDRS)
 $(TEST_LM): tests/test_gpt2.cpp src/gpt2.cpp src/dp.cpp src/gpt2.hpp src/dp.hpp src/tables.hpp
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ tests/test_gpt2.cpp src/gpt2.cpp src/dp.cpp
 
+$(COST_BIN): bench/search_cost.cpp src/dp.cpp src/dp.hpp src/tables.hpp src/cipher.hpp src/lang.hpp
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ bench/search_cost.cpp src/dp.cpp
+
 clean:
-	rm -f $(BIN) $(TEST_BIN) $(TEST_LM)
+	rm -f $(BIN) $(TEST_BIN) $(TEST_LM) $(COST_BIN)
 
 test: $(BIN) $(TEST_BIN) $(TEST_LM)
 	$(TEST_BIN)

@@ -4,3 +4,4 @@
 __pycache__/
 cache/
 *summary*.txt
+*.jsonl

@@ -137,6 +137,43 @@ int main()
         }
     }
 
+    // ── a fixed key prefix splits the search ────────────────────────────────
+    // Searching every prefix of length 1 or 2 separately finds the same keys, each once,
+    // and each with its prefix; for the column DP (key lengths 5-8) and the brute force (3).
+    {
+        const std::vector<Case> split_cases = {
+            {"meetmeatnoon", "emubq"},
+            {"sisterlikesshopping", "somekeyab"},
+            {"theeaglehaslandedonthe", "abcdefg"},
+            {"iloveyouverymuch", "key"},
+        };
+        for (const auto& c : split_cases) {
+            const std::string cipher = encrypt(c.plain, c.key);
+            const int kl = (int)c.key.size();
+            const auto all = find_keys(cipher, kl, dict, threads, SIZE_MAX);
+            const std::set<uint64_t> want(all.begin(), all.end());
+            for (int depth = 1; depth <= 2; depth++) {
+                std::vector<uint64_t> got;
+                bool prefixes_ok = true;
+                int parts = 1;
+                for (int i = 0; i < depth; i++) parts *= 26;
+                for (int p = 0; p < parts; p++) {
+                    std::vector<int> prefix;
+                    for (int i = 0, q = p; i < depth; i++, q /= 26) prefix.push_back(q % 26);
+                    for (uint64_t k : find_keys(cipher, kl, dict, threads, SIZE_MAX, nullptr, prefix)) {
+                        got.push_back(k);
+                        uint64_t q = k;
+                        for (int x : prefix) { prefixes_ok &= (int)(q % 26) == x; q /= 26; }
+                    }
+                }
+                const std::set<uint64_t> got_set(got.begin(), got.end());
+                check(prefixes_ok && got.size() == got_set.size() && got_set == want && want.count(pack_key(c.key, 26)),
+                      c.plain + ", key length " + std::to_string(kl) + ", split by " + std::to_string(parts) +
+                      " prefixes: " + std::to_string(got.size()) + " keys, unsplit " + std::to_string(want.size()));
+            }
+        }
+    }
+
     // ── language models ──────────────────────────────────────────────────────
     {
         // P(w) and P(w | w1) each sum to 1 over the dictionary.

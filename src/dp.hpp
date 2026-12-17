@@ -12,6 +12,10 @@ std::string unpack_key(uint64_t code, int key_len, int alpha);
 struct SearchStats {
     size_t peak_states = 0;      // largest number of DP states in one column (0 for brute force)
     bool   over_limit  = false;  // stopped: more than `limit` keys
+    // Cost measurements (bench/search_cost.cpp); empty / 0 for the brute force.
+    std::vector<size_t> column_states;   // distinct states after each column, column 0 first
+    size_t layer_bytes = 0;      // memory the stored columns take at the end of the forward pass
+    double forward_s = 0, backward_s = 0, keys_s = 0;   // time of the three phases
 };
 
 // Receives found keys in batches.  Called from worker threads, possibly concurrently, so it
@@ -24,12 +28,17 @@ using KeySink = std::function<void(const uint64_t* keys, size_t n)>;
 // A^key_len keys; longer ones the column DP.  Returns the number of keys.  Once more than
 // `limit` keys are found it stops, sets stats->over_limit and returns 0; keys already handed
 // to the sink must then be discarded by the caller.
+// `prefix` (letter indexes, at most key_len of them) fixes the first key letters: only keys
+// starting with it are searched.  The prefixes of one length split the key space, so
+// searching each of them finds every key exactly once, in parts that need less memory.
 size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict, int threads,
-                 size_t limit, const KeySink& sink, SearchStats* stats = nullptr);
+                 size_t limit, const KeySink& sink, SearchStats* stats = nullptr,
+                 const std::vector<int>& prefix = {});
 
 // The same, collected into a vector ({} when over the limit).
 std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
-                                int threads, size_t limit, SearchStats* stats = nullptr);
+                                int threads, size_t limit, SearchStats* stats = nullptr,
+                                const std::vector<int>& prefix = {});
 
 // Run fn(i) for i in [0, n) on `threads` threads, handing out indexes in chunks.
 void parallel_for(size_t n, int threads, const std::function<void(size_t)>& fn);
