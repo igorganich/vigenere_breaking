@@ -11,6 +11,9 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define GPT2_AVX2 1
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define GPT2_WASM_SIMD 1
 #endif
 
 namespace {
@@ -237,6 +240,22 @@ inline void micro_kernel(const float* A, int K, const float* panel, float out[MR
         }
     }
     for (int r = 0; r < MR; r++) for (int j = 0; j < 3; j++) _mm256_storeu_ps(out[r] + 8 * j, c[r][j]);
+#elif defined(GPT2_WASM_SIMD)
+    // WebAssembly SIMD: six 4-float vectors per row (no fused multiply-add in SIMD128).
+    v128_t c[MR][NR / 4];
+    for (int r = 0; r < MR; r++) for (int j = 0; j < NR / 4; j++) c[r][j] = wasm_f32x4_splat(0.0f);
+    const float* a[MR];
+    for (int r = 0; r < MR; r++) a[r] = A + (size_t)r * K;
+    for (int k = 0; k < K; k++) {
+        v128_t b[NR / 4];
+        for (int j = 0; j < NR / 4; j++) b[j] = wasm_v128_load(panel + 4 * j);
+        panel += NR;
+        for (int r = 0; r < MR; r++) {
+            const v128_t x = wasm_f32x4_splat(a[r][k]);
+            for (int j = 0; j < NR / 4; j++) c[r][j] = wasm_f32x4_add(c[r][j], wasm_f32x4_mul(x, b[j]));
+        }
+    }
+    for (int r = 0; r < MR; r++) for (int j = 0; j < NR / 4; j++) wasm_v128_store(out[r] + 4 * j, c[r][j]);
 #else
     for (int r = 0; r < MR; r++) for (int j = 0; j < NR; j++) out[r][j] = 0;
     for (int k = 0; k < K; k++, panel += NR)
@@ -247,14 +266,41 @@ inline void micro_kernel(const float* A, int K, const float* panel, float out[MR
 #endif
 }
 
-// C[M x N] = A[M x K] · B (+ bias).  M must be a multiple of MR.
+// Panel p of B as floats: in place for 32 bits, else turned into floats in `buf`.
+const float* panel_floats(const Gpt2::Packed& B, int p, std::vector<float>& buf)
+{
+    if (B.bits == 32) return B.weights() + (size_t)p * B.K * NR;
+    buf.resize((size_t)B.K * NR);
+    const int G = B.group;
+    const float* sc = B.scale + (size_t)p * (B.K / G) * NR;
+    float* out = buf.data();
+    if (B.bits == 8) {
+        const int8_t* q = (const int8_t*)B.q + (size_t)p * B.K * NR;
+        for (int k = 0; k < B.K; k++) {
+            const float* s = sc + (size_t)(k / G) * NR;
+            for (int j = 0; j < NR; j++) out[(size_t)k * NR + j] = (float)q[(size_t)k * NR + j] * s[j];
+        }
+    } else {
+        const int16_t* q = (const int16_t*)B.q + (size_t)p * B.K * NR;
+        for (int k = 0; k < B.K; k++) {
+            const float* s = sc + (size_t)(k / G) * NR;
+            for (int j = 0; j < NR; j++) out[(size_t)k * NR + j] = (float)q[(size_t)k * NR + j] * s[j];
+        }
+    }
+    return out;
+}
+
+// C[M x N] = A[M x K] · B (+ bias).  M must be a multiple of MR.  Stored weights are turned
+// into floats once per panel and row block, so quantized matrices take larger row blocks.
 void matmul(const float* A, int M, const Gpt2::Packed& B, float* C, int threads)
 {
-    const int row_blocks = (M + ROW_BLOCK - 1) / ROW_BLOCK;
+    const int rb = B.bits == 32 ? ROW_BLOCK : 4 * ROW_BLOCK;
+    const int row_blocks = (M + rb - 1) / rb;
     parallel_for((size_t)row_blocks * B.panels, threads, [&](size_t task){
-        const int p = (int)(task % B.panels), r0 = (int)(task / B.panels) * ROW_BLOCK;
-        const int r1 = std::min(M, r0 + ROW_BLOCK), n0 = p * NR, cols = std::min(NR, B.N - n0);
-        const float* panel = B.data.data() + (size_t)p * B.K * NR;
+        thread_local std::vector<float> buf;
+        const int p = (int)(task % B.panels), r0 = (int)(task / B.panels) * rb;
+        const int r1 = std::min(M, r0 + rb), n0 = p * NR, cols = std::min(NR, B.N - n0);
+        const float* panel = panel_floats(B, p, buf);
         float out[MR][NR];
         for (int i = r0; i < r1; i += MR) {
             micro_kernel(A + (size_t)i * B.K, B.K, panel, out);
@@ -292,21 +338,35 @@ bool Gpt2::available(const std::string& dir)
            std::ifstream(dir + "/tokenizer.json");
 }
 
+float Gpt2::Packed::at(int k, int n) const
+{
+    const size_t i = ((size_t)(n / NR) * K + k) * NR + n % NR;
+    if (bits == 32) return weights()[i];
+    const float s = scale[((size_t)(n / NR) * (K / group) + k / group) * NR + n % NR];
+    return (bits == 8 ? (float)((const int8_t*)q)[i] : (float)((const int16_t*)q)[i]) * s;
+}
+
+// The byte -> symbol table of GPT-2's byte-level BPE.
+void Gpt2::init_bytes()
+{
+    std::vector<int> bs;
+    for (int b = '!'; b <= '~'; b++) bs.push_back(b);
+    for (int b = 0xA1; b <= 0xAC; b++) bs.push_back(b);
+    for (int b = 0xAE; b <= 0xFF; b++) bs.push_back(b);
+    std::vector<bool> direct(256, false);
+    for (int b : bs) direct[b] = true;
+    int extra = 0;
+    for (int b = 0; b < 256; b++) {
+        byte_symbol_[b].clear();
+        append_utf8(byte_symbol_[b], direct[b] ? (uint32_t)b : (uint32_t)(256 + extra++));
+    }
+}
+
 Gpt2::Gpt2(const std::string& dir)
 {
     // Tokenizer: the byte -> symbol table of GPT-2's byte-level BPE, the vocabulary, the merges.
     {
-        std::vector<int> bs;
-        for (int b = '!'; b <= '~'; b++) bs.push_back(b);
-        for (int b = 0xA1; b <= 0xAC; b++) bs.push_back(b);
-        for (int b = 0xAE; b <= 0xFF; b++) bs.push_back(b);
-        std::vector<bool> direct(256, false);
-        for (int b : bs) direct[b] = true;
-        int extra = 0;
-        for (int b = 0; b < 256; b++) {
-            byte_symbol_[b].clear();
-            append_utf8(byte_symbol_[b], direct[b] ? (uint32_t)b : (uint32_t)(256 + extra++));
-        }
+        init_bytes();
         // OpenAI's release has vocab.json and merges.txt; others (dbmdz/german-gpt2) only a
         // Hugging Face tokenizer.json, whose BPE model holds the same vocabulary and merges.
         if (std::ifstream(dir + "/vocab.json")) {
@@ -351,9 +411,8 @@ Gpt2::Gpt2(const std::string& dir)
     n_vocab_ = wte_shape[0];
     n_ctx_   = wpe_shape[0];
     const int D = n_embd_;
-    wte_ = st.get(name("wte.weight"), (size_t)n_vocab_ * D);
     wpe_ = st.get(name("wpe.weight"), (size_t)n_ctx_ * D);
-    head_ = pack(wte_, D, n_vocab_, true, {});
+    head_ = pack(st.get(name("wte.weight"), (size_t)n_vocab_ * D), D, n_vocab_, true, {});   // also the input embeddings
     lnf_g_ = st.get(name("ln_f.weight"), D);
     lnf_b_ = st.get(name("ln_f.bias"), D);
     for (int l = 0; l < n_layer_; l++) {
@@ -369,6 +428,184 @@ Gpt2::Gpt2(const std::string& dir)
         L.out  = pack(st.get(p + "mlp.c_proj.weight", (size_t)4 * D * D), 4 * D, D, false, st.get(p + "mlp.c_proj.bias", D));
         layers_.push_back(std::move(L));
     }
+}
+
+// ── Compact file ──────────────────────────────────────────────────────────────
+//
+//   "VGPT2C1\n", u32 n_layer n_head n_embd n_vocab n_ctx eot
+//   u32 tokens, then per token: u32 id, u32 length, bytes      (byte-level symbols)
+//   u32 merges, then per merge: u32 length, bytes              ("a b", by rank)
+//   then, each array starting at a multiple of 16 bytes: wpe, ln_f g and b, the token
+//   embeddings (packed, transposed), and per layer ln_1 g, b, ln_2 g, b, c_attn, attn.c_proj,
+//   mlp.c_fc, mlp.c_proj.  A packed matrix: u32 K N bits group has_bias, its weights
+//   ([panel][k][24], float32, int16 or int8), with fewer bits the scales
+//   ([panel][k / group][24], float32), and the bias ([panel * 24] float32).
+// All numbers little-endian.
+
+namespace {
+
+constexpr char COMPACT_MAGIC[9] = "VGPT2C1\n";
+
+class Writer {
+public:
+    explicit Writer(const std::string& path) : f_(path, std::ios::binary) {
+        if (!f_) throw std::runtime_error("cannot write " + path);
+    }
+    void bytes(const void* p, size_t n) { f_.write((const char*)p, (std::streamsize)n); pos_ += n; }
+    void u32(uint32_t v) { bytes(&v, 4); }
+    void str(const std::string& s) { u32((uint32_t)s.size()); bytes(s.data(), s.size()); }
+    void align() { static const char zero[16] = {}; if (pos_ % 16) bytes(zero, 16 - pos_ % 16); }
+    template <class T> void array(const T* p, size_t n) { align(); bytes(p, n * sizeof(T)); }
+    void close(const std::string& path) { f_.close(); if (!f_) throw std::runtime_error("cannot write " + path); }
+
+private:
+    std::ofstream f_;
+    size_t pos_ = 0;
+};
+
+class Reader {
+public:
+    Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+    const uint8_t* bytes(size_t n) {
+        if (n > n_ - i_) throw std::runtime_error("GPT-2 compact file: truncated");
+        const uint8_t* r = p_ + i_;
+        i_ += n;
+        return r;
+    }
+    uint32_t u32() { uint32_t v; std::memcpy(&v, bytes(4), 4); return v; }
+    std::string str() { const uint32_t n = u32(); const uint8_t* b = bytes(n); return std::string((const char*)b, n); }
+    void align() { if (i_ % 16) bytes(16 - i_ % 16); }
+    template <class T> const T* array(size_t n) { align(); return (const T*)bytes(n * sizeof(T)); }
+    template <class T> std::vector<T> vec(size_t n) { const T* a = array<T>(n); return std::vector<T>(a, a + n); }
+
+private:
+    const uint8_t* p_;
+    size_t n_, i_ = 0;
+};
+
+void write_packed(Writer& w, const Gpt2::Packed& m, int bits, int group)
+{
+    if (m.bits != 32) throw std::runtime_error("GPT-2: save_compact needs a float32 model");
+    const int G = bits == 32 ? 0 : (group > 0 && m.K % group == 0 ? group : m.K);
+    w.u32((uint32_t)m.K); w.u32((uint32_t)m.N); w.u32((uint32_t)bits); w.u32((uint32_t)G); w.u32(!m.bias.empty());
+    if (bits == 32) {
+        w.array(m.weights(), (size_t)m.panels * m.K * NR);
+    } else {
+        // Symmetric: per column and group of G rows, scale = max |w| / (2^(bits-1) - 1).
+        const int qmax = bits == 8 ? 127 : 32767;
+        const size_t n = (size_t)m.panels * m.K * NR;
+        const float* src = m.weights();
+        std::vector<int8_t> q8(bits == 8 ? n : 0);
+        std::vector<int16_t> q16(bits == 16 ? n : 0);
+        std::vector<float> scale((size_t)m.panels * (m.K / G) * NR);
+        for (int p = 0; p < m.panels; p++)
+            for (int g = 0; g < m.K / G; g++)
+                for (int j = 0; j < NR; j++) {
+                    float mx = 0;
+                    for (int k = g * G; k < (g + 1) * G; k++) mx = std::max(mx, std::fabs(src[((size_t)p * m.K + k) * NR + j]));
+                    const float s = mx / qmax;
+                    scale[((size_t)p * (m.K / G) + g) * NR + j] = s;
+                    for (int k = g * G; k < (g + 1) * G; k++) {
+                        const size_t i = ((size_t)p * m.K + k) * NR + j;
+                        const long v = s > 0 ? std::lround(src[i] / s) : 0;
+                        const long c = std::max(-(long)qmax, std::min((long)qmax, v));
+                        if (bits == 8) q8[i] = (int8_t)c; else q16[i] = (int16_t)c;
+                    }
+                }
+        if (bits == 8) w.array(q8.data(), n); else w.array(q16.data(), n);
+        w.array(scale.data(), scale.size());
+    }
+    if (!m.bias.empty()) w.array(m.bias.data(), m.bias.size());
+}
+
+Gpt2::Packed read_packed(Reader& r)
+{
+    Gpt2::Packed m;
+    m.K = (int)r.u32(); m.N = (int)r.u32(); m.bits = (int)r.u32(); m.group = (int)r.u32();
+    const bool has_bias = r.u32() != 0;
+    if (m.K <= 0 || m.N <= 0 || (m.bits != 32 && m.bits != 16 && m.bits != 8) ||
+        (m.bits != 32 && (m.group <= 0 || m.K % m.group)))
+        throw std::runtime_error("GPT-2 compact file: bad matrix header");
+    m.panels = (m.N + NR - 1) / NR;
+    const size_t n = (size_t)m.panels * m.K * NR;
+    if (m.bits == 32) m.f32 = r.array<float>(n);
+    else {
+        m.q = m.bits == 8 ? (const void*)r.array<int8_t>(n) : (const void*)r.array<int16_t>(n);
+        m.scale = r.array<float>((size_t)m.panels * (m.K / m.group) * NR);
+    }
+    if (has_bias) m.bias = r.vec<float>((size_t)m.panels * NR);
+    return m;
+}
+
+} // namespace
+
+void Gpt2::save_compact(const std::string& path, int bits, int group, int head_bits) const
+{
+    if (!head_bits) head_bits = bits;
+    for (int b : {bits, head_bits})
+        if (b != 32 && b != 16 && b != 8) throw std::runtime_error("GPT-2: bits must be 32, 16 or 8");
+    Writer w(path);
+    w.bytes(COMPACT_MAGIC, 8);
+    for (int v : {n_layer_, n_head_, n_embd_, n_vocab_, n_ctx_, eot_}) w.u32((uint32_t)v);
+    std::vector<std::pair<int, std::string>> tokens;
+    for (const auto& [t, id] : vocab_) tokens.emplace_back(id, t);
+    std::sort(tokens.begin(), tokens.end());
+    w.u32((uint32_t)tokens.size());
+    for (const auto& [id, t] : tokens) { w.u32((uint32_t)id); w.str(t); }
+    std::vector<std::string> merges(merge_rank_.size());
+    for (const auto& [m, rank] : merge_rank_) merges.at(rank) = m;
+    w.u32((uint32_t)merges.size());
+    for (const auto& m : merges) w.str(m);
+    w.array(wpe_.data(), wpe_.size());
+    w.array(lnf_g_.data(), lnf_g_.size());
+    w.array(lnf_b_.data(), lnf_b_.size());
+    write_packed(w, head_, head_bits, group);
+    for (const Layer& L : layers_) {
+        for (const auto* v : {&L.ln1_g, &L.ln1_b, &L.ln2_g, &L.ln2_b}) w.array(v->data(), v->size());
+        for (const auto* m : {&L.attn, &L.proj, &L.fc, &L.out}) write_packed(w, *m, bits, group);
+    }
+    w.close(path);
+}
+
+Gpt2::Gpt2(std::shared_ptr<const uint8_t> blob, size_t size) : blob_(std::move(blob))
+{
+    Reader r(blob_.get(), size);
+    if (std::memcmp(r.bytes(8), COMPACT_MAGIC, 8) != 0) throw std::runtime_error("not a GPT-2 compact file");
+    n_layer_ = (int)r.u32(); n_head_ = (int)r.u32(); n_embd_ = (int)r.u32();
+    n_vocab_ = (int)r.u32(); n_ctx_ = (int)r.u32(); eot_ = (int)r.u32();
+    if (n_layer_ <= 0 || n_layer_ > 64 || n_head_ <= 0 || n_embd_ % n_head_ || n_vocab_ <= 0 || n_ctx_ <= 0)
+        throw std::runtime_error("GPT-2 compact file: bad header");
+    init_bytes();
+    for (uint32_t i = 0, n = r.u32(); i < n; i++) { const int id = (int)r.u32(); vocab_[r.str()] = id; }
+    for (uint32_t i = 0, n = r.u32(); i < n; i++) merge_rank_.emplace(r.str(), (int)i);
+    const int D = n_embd_;
+    wpe_ = r.vec<float>((size_t)n_ctx_ * D);
+    lnf_g_ = r.vec<float>(D);
+    lnf_b_ = r.vec<float>(D);
+    head_ = read_packed(r);
+    if (head_.K != D || head_.N != n_vocab_) throw std::runtime_error("GPT-2 compact file: bad embeddings");
+    for (int l = 0; l < n_layer_; l++) {
+        Layer L;
+        L.ln1_g = r.vec<float>(D); L.ln1_b = r.vec<float>(D);
+        L.ln2_g = r.vec<float>(D); L.ln2_b = r.vec<float>(D);
+        L.attn = read_packed(r); L.proj = read_packed(r); L.fc = read_packed(r); L.out = read_packed(r);
+        if (L.attn.K != D || L.attn.N != 3 * D || L.proj.K != D || L.proj.N != D ||
+            L.fc.K != D || L.fc.N != 4 * D || L.out.K != 4 * D || L.out.N != D)
+            throw std::runtime_error("GPT-2 compact file: bad layer shapes");
+        layers_.push_back(std::move(L));
+    }
+}
+
+std::unique_ptr<Gpt2> Gpt2::open_compact(const std::string& path)
+{
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("cannot open " + path);
+    const size_t n = (size_t)f.tellg();
+    std::shared_ptr<uint8_t> blob(new uint8_t[n], std::default_delete<uint8_t[]>());
+    f.seekg(0);
+    f.read((char*)blob.get(), (std::streamsize)n);
+    if (!f) throw std::runtime_error("cannot read " + path);
+    return std::make_unique<Gpt2>(std::shared_ptr<const uint8_t>(blob), n);
 }
 
 // ── Tokenizer ─────────────────────────────────────────────────────────────────
@@ -477,9 +714,8 @@ std::vector<double> Gpt2::forward(const std::vector<std::vector<int>>& seqs, int
     for (size_t s = 0; s < seqs.size(); s++)
         for (size_t p = 0; p < seqs[s].size(); p++) {
             float* xr = &x[(size_t)(start[s] + p) * D];
-            const float* e = &wte_[(size_t)seqs[s][p] * D];
             const float* q = &wpe_[p * D];
-            for (int d = 0; d < D; d++) xr[d] = e[d] + q[d];
+            for (int d = 0; d < D; d++) xr[d] = head_.at(d, seqs[s][p]) + q[d];
         }
 
     const float scale = 1.0f / std::sqrt((float)hd);
@@ -537,14 +773,16 @@ std::vector<double> Gpt2::forward(const std::vector<std::vector<int>>& seqs, int
     std::vector<float> hr((size_t)Rp * D, 0.0f);
     for (int r = 0; r < R; r++) std::copy_n(&h[(size_t)row_of[r] * D], D, &hr[(size_t)r * D]);
     std::vector<float> pmax((size_t)Rp * P), psum((size_t)Rp * P), tlogit(Rp, 0.0f);
+    const int ROW_BLOCK = head_.bits == 32 ? ::ROW_BLOCK : 4 * ::ROW_BLOCK;   // as in matmul
     const int row_blocks = (Rp + ROW_BLOCK - 1) / ROW_BLOCK;
     constexpr int PANEL_GROUP = 32;
     const int groups = (P + PANEL_GROUP - 1) / PANEL_GROUP;
     parallel_for((size_t)row_blocks * groups, threads, [&](size_t task){
+        thread_local std::vector<float> buf;
         const int g = (int)(task % groups), r0 = (int)(task / groups) * ROW_BLOCK, r1 = std::min(Rp, r0 + ROW_BLOCK);
         float out[MR][NR];
         for (int p = g * PANEL_GROUP; p < std::min(P, (g + 1) * PANEL_GROUP); p++) {
-            const float* panel = head_.data.data() + (size_t)p * D * NR;
+            const float* panel = panel_floats(head_, p, buf);
             const int v0 = p * NR, cols = std::min(NR, n_vocab_ - v0);
             for (int i = r0; i < r1; i += MR) {
                 micro_kernel(&hr[(size_t)i * D], D, panel, out);

@@ -9,7 +9,7 @@ IMAGE=emscripten/emsdk:4.0.10
 mkdir -p wasm/.emcache wasm/web
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src -e EM_CACHE=/src/wasm/.emcache "$IMAGE" \
   em++ -std=c++17 -O3 -fwasm-exceptions -Isrc \
-    wasm/api.cpp src/dp.cpp src/index.cpp \
+    wasm/api.cpp src/dp.cpp src/index.cpp src/rescore.cpp src/gpt2.cpp \
     -lembind \
     -sMODULARIZE=1 -sEXPORT_NAME=VigenereModule -sENVIRONMENT=worker,node \
     -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=32MB -sMAXIMUM_MEMORY=2GB -sABORTING_MALLOC=0 \

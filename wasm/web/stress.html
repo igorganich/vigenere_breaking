@@ -89,6 +89,8 @@
     <ol id="top"></ol>
   </section>
 
+  <section class="panel" id="rerank"></section>
+
   <section class="panel hidden" id="report-panel">
     <label>Report to send back (tap to select)
       <textarea id="report" readonly></textarea>
@@ -96,6 +98,7 @@
   </section>
 </main>
 <script src="pool.js"></script>
+<script src="rerank.js"></script>
 <script>
   'use strict';
   const CIPHER = 'yzjpjvmizsftdcpazscqjrfnh', TRUE_KEY = 'qzxwvkjplmrt', TOTAL = 152345867;
@@ -103,7 +106,25 @@
   const fmt = (n) => Number(n).toLocaleString('en-US');
   const DATA = new URL('../../txt', location.href).href;
   const {WorkerPool, autoWorkers} = VigenerePool;
-  let pool = null, peakMB = 0, loadInfo = null;
+  let pool = null, peakMB = 0, loadInfo = null, reportLines = [];
+  // GPT-2 needs the memory the search workers hold: they are closed first.
+  const rerank = new VigenereRerank.Panel($('rerank'), {
+    beforeStart: async () => { if (pool) pool.terminate(); pool = null; },
+    mark: (c) => c.key === TRUE_KEY,
+    onDone: (g) => {
+      const lines = [`gpt2: ${g.model} model, ${g.workers} worker(s), best ${g.shortlist}`];
+      if (g.error) lines.push(`gpt2 error: ${g.error}`);
+      else {
+        const i = g.list.findIndex(c => c.key === TRUE_KEY);
+        lines.push(`gpt2 download: ${g.downloadSeconds.toFixed(1)} s${g.cached ? ' (from the cache)' : ''}${g.kept ? '' : ' (not kept: no Cache API)'}, load: ${g.loadSeconds.toFixed(1)} s`,
+                   `gpt2 ${g.cancelled ? 'stopped' : 'complete'}: ${g.done} sentences in ${g.seconds.toFixed(1)} s, ${g.msPerSentence.toFixed(0)} ms per sentence per worker, ${(g.heapMB || 0).toFixed(0)} MB`,
+                   `true plaintext rank after GPT-2: ${i >= 0 ? i + 1 : 'not found'}`,
+                   `rank 1 after GPT-2: ${g.list[0].key} ${g.list[0].sentence}`);
+      }
+      $('report').value = reportLines.concat(lines).join('\n');
+      $('report-panel').classList.remove('hidden');
+    },
+  });
 
   const cores = navigator.hardwareConcurrency || '?';
   $('device').textContent = `${cores} threads` + (navigator.deviceMemory ? `, about ${navigator.deviceMemory} GB memory` : '') +
@@ -128,6 +149,7 @@
     const n = Math.max(1, +$('workers').value || 1), maxMB = Math.max(8, +$('maxmb').value || 64);
     busy(true);
     $('result').classList.add('hidden'); $('report-panel').classList.add('hidden');
+    rerank.setResult(null);
     peakMB = 0; $('bar').style.width = '0';
     try {
       if (pool) pool.terminate();
@@ -137,10 +159,11 @@
       const loaded = await pool.load('en', DATA);
       loadInfo = {seconds: (performance.now() - t0) / 1000, heapMB: loaded.heapMB};
       mem(loaded.heapMB);
-      const r = await pool.crack(CIPHER, {maxKeyLength: 12, depth: 2, top: 1000, buffer: 1e6,
+      const r = await pool.crack(CIPHER, {maxKeyLength: 12, depth: 2, top: 5000, buffer: 1e6,
                                           maxCandidates: 1e9, maxBytes: maxMB * 1e6}, progress);
       mem(r.heapMB);
       show(r, n, maxMB);
+      rerank.setResult(r, 'en');
     } catch (e) {
       status('Error: ' + (e.message || e), 'err');
       report(null, n, maxMB, String(e.message || e));
@@ -179,6 +202,7 @@
       `true plaintext rank: ${rank || 'not in the best 1000'}`,
       `rank 1: ${r.best.length ? r.best[0].key + ' ' + r.best[0].words : '-'}`);
     if (error) lines.push(`error: ${error}`);
+    reportLines = lines;
     $('report').value = lines.join('\n');
     $('report-panel').classList.remove('hidden');
   }

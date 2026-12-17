@@ -59,8 +59,63 @@ of the true plaintext, and a short report to copy. To open it from a phone on th
 `python3 -m http.server 8766 --bind 0.0.0.0` from the repository root, then
 `http://<this computer's address>:8766/wasm/web/stress.html`.
 
+## GPT-2 re-ranking (optional)
+
+After a search, the pages offer to re-rank the best candidates with GPT-2, as
+`bin/vigenere crack` does: each is read as a sentence ("I am told to go and see it by four.",
+from `lm_sentence`, which `describe` now returns) and the shortlist is ordered by
+log P_GPT-2(sentence) - key length * ln A, ties by trigram rank; the rest keep the trigram
+order. The search workers are closed first, to free their memory.
+
+- **Its own module.** `src/gpt2.cpp` builds to `wasm/web/gpt2.{js,wasm}` (`bash
+  wasm/build_gpt2.sh`), with a WebAssembly SIMD matrix kernel next to the AVX2 one. The page
+  loads it only for the re-ranking, in workers (`gpt2_worker.js`, driven by `rerank.js`), each
+  with its own copy of the model.
+- **Compact model files.** `bash wasm/make_gpt2_models.sh [en|de|uk]` (after
+  `tools/get_gpt2.sh [de|uk]`) writes three files per language to `models/<gpt2 dir>/web/` with
+  `bin/gpt2_compact`: the weight matrices already in
+  panels, the token embeddings once (they were held twice: as read and packed for the output
+  layer, also natively), read in place from one block of memory that the download is streamed
+  into. Products are always in float32; stored weights are turned into floats a panel at a time.
+
+  | Model | File | Memory per worker | Scores vs float32 (1,000 sentences each: 2 English, 1 German, 1 Ukrainian) |
+  |---|---|---|---|
+  | full (float32) | 498-501 MB | about 600 MB | the same as native (within 0.0002 nats) |
+  | 16-bit | 251-255 MB | about 370 MB | within 0.013 nats (en), 0.009 (de), 0.004 (uk): only candidates that close swap; the same first |
+  | light (8-bit layers, 16-bit embeddings) | 166-170 MB | about 250 MB | within 0.72 nats (en), 1.06 (de), 0.95 (uk): pairs up to 1.7 nats apart can swap; the same first |
+
+  All 8-bit (129 MB) moved scores by up to 4 nats, also with a scale per 32 or 64 rows, and is
+  not offered; the token embeddings are what 8 bits hurt most.
+- **Kept by the browser.** The file is downloaded once and kept in the Cache, in 64 MB pieces
+  (one 500 MB entry fails in Chromium). The Cache needs a secure page (HTTPS or localhost);
+  on plain HTTP the model is kept for the visit only.
+- **Suggestions by device** (`rerank.js`, all can be changed): the full model on devices that
+  report 8 GB (Chrome's most; phones too) or desktops with 8+ cores that do not report memory,
+  16-bit at 4 GB and wherever memory is not reported (Safari, Firefox), light below 4 GB. Workers: as for the
+  search (half the cores on phones), within a quarter of the memory at the model's size per
+  worker; 1 on phones that do not report memory. Shortlist: the largest of 1,000, 2,000, 5,000,
+  10,000 and 20,000 that should take about 3 minutes (160 ms per sentence per worker on a
+  desktop, 200 on a phone, until measured), at least 1,000, at most what the search kept.
+  Progress shows the time left; Stop keeps the re-ranking of the sentences read.
+
+`node wasm/test_gpt2_node.js MODEL [<index>.lm [TOLERANCE]]` (in the emsdk Docker image)
+checks a model (`models/gpt2` or a compact file) against the reference scores and every
+sentence of a native rescoring; `bin/gpt2_compact compare` does the same natively.
+
+Measured on this desktop: one thread in Node, the best 1,000 of the 25-letter ciphertext (key
+lengths 1-10), about 155-160 ms per sentence with any of the three models (native with
+AVX2/FMA: 79 ms). In the browser, helloworld/secret (key lengths 1-8), the best 1,000 on 4
+workers: 18 s with the full model, 23 s with the 16-bit one; the same first three and scores as
+native. The German and Ukrainian examples of the test page: the same first three as native
+(16-bit and light). The stress case with the full model on 8 workers: the best 1,000 in 18 s,
+the true plaintext first (17th by trigram).
+
+On an Android phone (8 cores, Chrome 159, "8 GB"), the stress case: the search on 4 workers in
+8.7 minutes, then the full model on 3 workers: downloaded in 38 s over Wi-Fi, loaded in 2.8 s,
+the best 1,000 in 54 s (155 ms per sentence per worker, as on the desktop), 1.8 GB in all, and
+the true plaintext first.
+
 ## Not yet done
 
 - The tables are downloaded as text, about 30 MB (less compressed).
 - Calibration: choosing the split depth, buffer and number of workers from the device.
-- Not measured on a phone yet.

@@ -105,8 +105,11 @@
     </div>
     <ul class="notes" id="notes"></ul>
   </section>
+
+  <section class="panel" id="rerank"></section>
 </main>
 <script src="pool.js"></script>
+<script src="rerank.js"></script>
 <script>
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -114,6 +117,12 @@
   const DATA = new URL('../../txt', location.href).href;   // served from the repository root
   const {WorkerPool, autoWorkers} = VigenerePool;
   let pool = null, loaded = null, running = false, showRows = 50;
+  // GPT-2 needs the memory the search workers hold: they are closed first (and reloaded for
+  // the next search).
+  const rerank = new VigenereRerank.Panel($('rerank'), {
+    beforeStart: async () => { if (pool) pool.terminate(); pool = null; loaded = null; },
+    onDone: (info) => { window.lastRerank = info; },
+  });
   window.lastResult = null;                                  // for scripted checks
 
   $('workers').value = autoWorkers();
@@ -179,8 +188,11 @@
     try {
       await ready();
       $('rows').innerHTML = ''; $('notes').innerHTML = ''; $('bar').style.width = '0';
+      rerank.setResult(null);
       status('Searching…');
-      show(await pool.crack($('text').value, opts, progress));
+      const r = await pool.crack($('text').value, opts, progress);
+      show(r);
+      rerank.setResult(r, $('lang').value);
     } catch (e) {
       status(String(e.message || e), true);
     }

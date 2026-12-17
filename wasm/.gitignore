@@ -1,3 +1,5 @@
 web/vigenere.js
 web/vigenere.wasm
 .emcache/
+web/gpt2.js
+web/gpt2.wasm

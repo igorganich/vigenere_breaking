@@ -198,7 +198,7 @@
       all = all.slice(0, opts.top);
       const described = (await this.call(this.workers[0], {type: 'describe', records: all.map(e => e[1])})).list;
       return {
-        cipher: plan.cipher,
+        cipher: plan.cipher, alphabet: A,
         best: described.map((d, i) => Object.assign({rank: i + 1}, d)),
         perKeyLength, candidates: total, notes, partial,
         complete: !this.cancelled, cancelled: this.cancelled,

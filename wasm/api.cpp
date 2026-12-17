@@ -11,7 +11,8 @@
 //                                     its A parts with one more prefix letter instead
 //   drop(kl)                          forget a key length's list (over the limit)
 //   best(kl)                          -> [[score, "record"], ...], best first
-//   describe(["record", ...])         -> [{key, plain, words, score}]
+//   describe(["record", ...])         -> [{key, plain, words, sentence, keyLength, score}]
+//                                        (sentence: as GPT-2 reads it, see rescore.hpp)
 //   heapMB()                          size of the WebAssembly memory
 //
 // Errors (out of memory included) come back as {"error": "..."}.
@@ -29,6 +30,7 @@
 #include "index.hpp"
 #include "lang.hpp"
 #include "model.hpp"
+#include "rescore.hpp"
 #include "tables.hpp"
 
 namespace {
@@ -165,7 +167,8 @@ std::string describe(std::string records_json)
                 words += c.words[i];
             }
             o += (first ? "{" : ",{") + std::string("\"key\":\"") + esc(a.decode(c.key)) + "\",\"plain\":\"" + esc(a.decode(c.plain)) +
-                 "\",\"words\":\"" + esc(a.decode(words)) + "\",\"score\":" + num(c.score) + "}";
+                 "\",\"words\":\"" + esc(a.decode(words)) + "\",\"sentence\":\"" + esc(lm_sentence(c.plain, c.words, g_dict.get())) +
+                 "\",\"keyLength\":" + std::to_string(c.key.size()) + ",\"score\":" + num(c.score) + "}";
             first = false;
         }
         return o + "]";
