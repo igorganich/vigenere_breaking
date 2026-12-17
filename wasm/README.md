@@ -48,6 +48,12 @@ once, hands them to its workers (`worker.js`, driven by `pool.js`), and searches
 with live progress, cancel and the best candidates. `engine.js` is the same search on one
 module without workers, used by `wasm/test_node.js`.
 
+`wasm/web/stress.html` runs only the stress case (25 letters, key lengths 1-12) with a worker
+count and memory limit to choose, for trying phones: it shows the time, the memory and the rank
+of the true plaintext, and a short report to copy. To open it from a phone on the same network:
+`python3 -m http.server 8766 --bind 0.0.0.0` from the repository root, then
+`http://<this computer's address>:8766/wasm/web/stress.html`.
+
 ## Not yet done
 
 - The tables are downloaded as text, about 30 MB (less compressed).
