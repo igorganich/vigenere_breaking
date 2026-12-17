@@ -24,14 +24,19 @@
     return x < y ? -1 : x > y ? 1 : 0;
   }
 
-  // Workers for this device: one per core but one, and about 250 MB each where the browser
-  // tells the memory (Chromium); at most 2 where it does not and the device looks mobile.
+  // Workers for this device.  Each takes about 190 MB with the default memory limit.
+  // - Desktop: one per core but one.  Phone: half the cores, as the others are usually slow
+  //   (an 8-core phone: 4 workers 8.8 min, 7 workers 7.5 min for 75% more memory).
+  // - Where the browser tells the memory (Chromium, secure pages only, at most "8 GB"): at
+  //   most a quarter of it.  Where it does not, at most 2 on a phone.
+  const WORKER_MB = 190;
   function autoWorkers() {
     const cores = navigator.hardwareConcurrency || 2;
-    let n = Math.max(1, cores - 1);
-    if (navigator.deviceMemory) n = Math.min(n, Math.max(1, Math.floor(navigator.deviceMemory * 1024 * 0.5 / 250)));
-    else if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) n = Math.min(n, 2);
-    return Math.min(n, 16);
+    const mobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+    let n = mobile ? Math.floor(cores / 2) : cores - 1;
+    if (navigator.deviceMemory) n = Math.min(n, Math.floor(navigator.deviceMemory * 1024 * 0.25 / WORKER_MB));
+    else if (mobile) n = Math.min(n, 2);
+    return Math.max(1, Math.min(n, 16));
   }
 
   class WorkerPool {

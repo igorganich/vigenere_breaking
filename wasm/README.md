@@ -16,8 +16,9 @@ included.
   workers, each with its own WebAssembly module and about 190 MB; it merges their best lists at
   the end. Key lengths are skipped for too many candidates exactly as in the sequential search.
   Progress is shown and a run can be cancelled; the best of what was searched is kept. The
-  default number of workers comes from the device (cores, and memory where the browser tells
-  it: Chromium); it is 2 at most on phones that do not.
+  default number of workers comes from the device: one per core but one on a desktop, half the
+  cores on a phone (the others are usually slow cores), and at most a quarter of the memory
+  where the browser tells it (Chromium on secure pages); 2 at most on phones that do not.
 - **A memory limit per part.** A part whose columns would outgrow `SearchOptions::max_bytes`
   stops as soon as the column being built would take more, before it hands out any key, and is searched again as 26 parts with one more key letter
   fixed (the test page's "search memory limit", default 64 MB). Only heavy parts pay for the
@@ -29,7 +30,11 @@ included.
 Measured in Node (one worker, this desktop), 25 letters with key lengths 1-12, 152 million
 candidates, the same list as native: 32 minutes and 187 MB of WebAssembly memory with the
 64 MB limit (35 parts split further); 28 minutes and 519 MB without it. In the browser with 8
-workers: 4.4 minutes and 1.5 GB in all (187 MB per worker), the same list.
+workers: 4.4 minutes and 1.5 GB in all (187 MB per worker), the same list. On an Android
+phone (8 cores, Chrome 159) with 2 workers: 15 minutes and 373 MB in all; with 4 workers:
+8.8 minutes and 747 MB in all; with 7 workers: 7.5 minutes and 1.3 GB in all (more workers than
+fast cores add little). All three found the same 152 million candidates and put the true
+plaintext at rank 17, as on the desktop.
 
 The list is the same as the native one: `bash wasm/test.sh` compares the best candidates of the
 WebAssembly build (run in Node) with `bin/vigenere crack` for a ciphertext.
