@@ -69,6 +69,7 @@
       <label>Keep best <input id="top" type="number" min="1" max="100000" value="1000"></label>
       <label>Dedup buffer (states) <input id="buffer" type="number" min="1000" value="1000000"></label>
       <label>Max candidates <input id="maxcand" type="number" min="1" value="1000000000"></label>
+      <label>Search memory limit (MB) <input id="maxmb" type="number" min="0" value="64"></label>
     </div>
     <div class="row">
       <button id="start" class="primary" disabled>Loading…</button>
@@ -178,14 +179,15 @@
     $('s-mem').textContent = r.heapMB.toFixed(0) + ' MB';
     $('s-time').textContent = r.seconds.toFixed(1) + ' s';
     status((r.cancelled ? 'Cancelled: best of what was searched. ' : `Done: ${fmt(r.candidates)} candidates. `) +
-           `${r.seconds.toFixed(1)} s, largest search part ${r.peakColumnsMB.toFixed(1)} MB of columns.`);
+           `${r.seconds.toFixed(1)} s, largest search part ${r.peakColumnsMB.toFixed(1)} MB of columns` +
+           (r.refined ? `, ${fmt(r.refined)} parts split further to fit the memory limit.` : '.'));
   }
   function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]); }
 
   $('start').onclick = () => {
     const p = {text: $('text').value, opts: {
       maxKeyLength: +$('maxkl').value, depth: +$('depth').value, top: +$('top').value,
-      buffer: +$('buffer').value, maxCandidates: +$('maxcand').value}};
+      buffer: +$('buffer').value, maxCandidates: +$('maxcand').value, maxBytes: +$('maxmb').value * 1e6}};
     if (loadedLang !== $('lang').value) { pending = p; load($('lang').value); } else crack(p);
   };
   $('cancel').onclick = () => { worker.postMessage({type: 'cancel'}); status('Cancelling after the current part…'); };

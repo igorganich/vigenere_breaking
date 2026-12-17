@@ -12,6 +12,7 @@ std::string unpack_key(uint64_t code, int key_len, int alpha);
 struct SearchStats {
     size_t peak_states = 0;      // largest number of DP states in one column (0 for brute force)
     bool   over_limit  = false;  // stopped: more than `limit` keys
+    bool   too_big     = false;  // stopped: the columns outgrew SearchOptions::max_bytes
     // Cost measurements (bench/search_cost.cpp); empty / 0 for the brute force.
     std::vector<size_t> column_states;   // distinct states after each column, column 0 first
     size_t layer_bytes = 0;      // memory the stored columns take at the end of the forward pass
@@ -31,6 +32,10 @@ struct SearchOptions {
     // together: the extra memory of building a column is about 8-16 bytes each.  Smaller
     // buffers save memory and deduplicate more often.
     size_t buffer = 8'000'000;
+    // Memory the stored columns may take (0: no limit).  A search whose columns grow beyond it
+    // stops during the forward pass, before any key is handed to the sink, and sets
+    // SearchStats::too_big: search its key prefixes one letter longer instead.
+    size_t max_bytes = 0;
 };
 
 // Every key of length key_len (1 <= key_len < cipher.size() <= 25) whose decryption splits

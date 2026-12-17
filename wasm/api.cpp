@@ -4,8 +4,11 @@
 // shown, a run cancelled, and units spread over several workers whose lists are merged.
 //
 //   load(lang)                        read /data/<lang>/ (written by the worker) -> {ok, words}
-//   start(text, maxKeyLength, depth, top, buffer) -> {cipher, n, units: [[kl, depth, part, parts]], notes}
-//   run(kl, depth, part, parts, limit)  -> {found, kept, over, ms, peakStates, columnsMB}
+//   start(text, maxKeyLength, depth, top, buffer, maxBytes)
+//                                     -> {cipher, n, alphabet, units: [[kl, depth, part, parts]], notes}
+//   run(kl, depth, part, parts, limit)  -> {found, kept, over, tooBig, ms, peakStates, columnsMB}
+//                                     tooBig: the part outgrew maxBytes and kept nothing; search
+//                                     its A parts with one more prefix letter instead
 //   drop(kl)                          forget a key length's list (over the limit)
 //   best(kl)                          -> [[score, "record"], ...], best first
 //   describe(["record", ...])         -> [{key, plain, words, score}]
@@ -80,7 +83,7 @@ std::string load(std::string lang)
     });
 }
 
-std::string start(std::string text, int max_key_length, int depth, int top, double buffer)
+std::string start(std::string text, int max_key_length, int depth, int top, double buffer, double max_bytes)
 {
     return guarded([&]{
         if (!g_dict) throw std::runtime_error("no language loaded");
@@ -88,7 +91,8 @@ std::string start(std::string text, int max_key_length, int depth, int top, doub
         if (cipher.size() < 2 || cipher.size() > 25)
             throw std::runtime_error("the ciphertext must have 2 to 25 letters (it has " + std::to_string(cipher.size()) + ")");
         g_session.reset();
-        g_session = std::make_unique<CrackSession>(cipher, *g_dict, *g_model, (size_t)top, (size_t)buffer, 1);
+        g_session = std::make_unique<CrackSession>(cipher, *g_dict, *g_model, (size_t)top, (size_t)buffer, 1,
+                                                   (size_t)max_bytes);
         std::vector<std::string> notes;
         const auto units = g_session->plan(max_key_length, depth, &notes);
         std::string o = "{\"cipher\":\"" + esc(g_dict->alphabet.decode(cipher)) + "\",\"n\":" + std::to_string(cipher.size()) +
@@ -110,7 +114,8 @@ std::string run(int kl, int depth, double part, double parts, double limit)
         const auto r = g_session->run(CrackUnit{kl, depth, (size_t)part, (size_t)parts}, (size_t)limit);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return "{\"found\":" + std::to_string(r.found) + ",\"kept\":" + std::to_string(r.kept) +
-               ",\"over\":" + (r.over ? "true" : "false") + ",\"ms\":" + num(ms) +
+               ",\"over\":" + (r.over ? "true" : "false") + ",\"tooBig\":" + (r.too_big ? "true" : "false") +
+               ",\"ms\":" + num(ms) +
                ",\"peakStates\":" + std::to_string(r.stats.peak_states) +
                ",\"columnsMB\":" + num(r.stats.layer_bytes / 1e6) + "}";
     });

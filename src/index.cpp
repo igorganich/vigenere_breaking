@@ -341,9 +341,21 @@ void offer(std::vector<ScoredRecord>& heap, size_t top, const ScoredRecord& e)
 } // namespace
 
 CrackSession::CrackSession(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
-                           size_t top, size_t buffer, int threads)
+                           size_t top, size_t buffer, int threads, size_t max_bytes)
     : cipher_(cipher), dict_(dict), model_(model), top_(std::max<size_t>(top, 1)), buffer_(buffer),
-      threads_(std::max(1, threads)), heaps_(13) {}
+      max_bytes_(max_bytes), threads_(std::max(1, threads)), heaps_(13) {}
+
+std::vector<CrackUnit> CrackSession::refine(const CrackUnit& u) const
+{
+    const size_t A = (size_t)dict_.alphabet.size();
+    if (u.depth >= u.key_length)
+        throw std::runtime_error("key length " + std::to_string(u.key_length) + " does not fit in the memory limit");
+    size_t step = 1;
+    for (int i = 0; i < u.depth; i++) step *= A;      // the new letter's place value
+    std::vector<CrackUnit> out;
+    for (size_t x = 0; x < A; x++) out.push_back({u.key_length, u.depth + 1, u.part + x * step, u.parts * A});
+    return out;
+}
 
 std::vector<CrackUnit> CrackSession::plan(int max_key_length, int split_depth, std::vector<std::string>* notes) const
 {
@@ -369,6 +381,7 @@ CrackSession::UnitResult CrackSession::run(const CrackUnit& u, size_t limit)
     const int n = (int)cipher_.size(), A = dict_.alphabet.size(), kl = u.key_length;
     SearchOptions so;
     so.buffer = buffer_;
+    so.max_bytes = max_bytes_;
     for (size_t i = 0, q = u.part; i < (size_t)u.depth; i++, q /= (size_t)A) so.prefix.push_back((int)(q % A));
     UnitResult r;
     std::mutex mu;
@@ -386,6 +399,7 @@ CrackSession::UnitResult CrackSession::run(const CrackUnit& u, size_t limit)
         for (const auto& e : scored) offer(heap, top_, e);
     }, &r.stats, so);
     r.over = r.stats.over_limit;
+    r.too_big = r.stats.too_big;
     return r;
 }
 
@@ -417,8 +431,8 @@ CrackResult crack_top(const std::string& cipher, const Dictionary& dict, const L
                       const CrackOptions& opt)
 {
     CrackResult res;
-    CrackSession session(cipher, dict, model, opt.top, opt.buffer, opt.threads);
-    const auto units = session.plan(opt.max_key_length, opt.split_depth, &res.summary.notes);
+    CrackSession session(cipher, dict, model, opt.top, opt.buffer, opt.threads, opt.max_bytes);
+    auto units = session.plan(opt.max_key_length, opt.split_depth, &res.summary.notes);
     size_t total = 0;
     for (size_t i = 0; i < units.size() && !res.stopped;) {
         // One key length: its units in turn, until done or over the limit (then it is
@@ -430,6 +444,11 @@ CrackResult crack_top(const std::string& cipher, const Dictionary& dict, const L
         for (; i < units.size() && units[i].key_length == kl; i++) {
             if (over || res.stopped) continue;
             const auto r = session.run(units[i], room - std::min(room, found));
+            if (r.too_big) {                // search its 26 smaller parts next
+                const auto finer = session.refine(units[i]);
+                units.insert(units.begin() + (long)i + 1, finer.begin(), finer.end());
+                continue;
+            }
             found += r.found; kept += r.kept; over = r.over;
             if (opt.progress && !opt.progress(CrackProgress{kl, units[i].part + 1, units[i].parts, total + kept}))
                 res.stopped = true;

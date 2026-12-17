@@ -1,9 +1,11 @@
 #pragma once
 #include "tables.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -106,16 +108,46 @@ inline bool parse_model_kind(const std::string& s, ModelKind* k)
 
 namespace model_detail {
 
-inline std::string read_all(const std::string& path)
-{
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + path);
-    return {std::istreambuf_iterator<char>(f), {}};
-}
-
 inline void fnv(uint64_t& h, const std::string& s)
 {
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+}
+
+// Calls fn(fields, n) for each line of a file with its whitespace-separated fields (at most
+// 8), reading the file in blocks so it is never held whole; hashes its bytes into *fp (if
+// given) exactly as fnv over the whole text would.  Returns the number of lines.
+template <class F>
+inline size_t for_each_line(const std::string& path, uint64_t* fp, F&& fn)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + path);
+    std::vector<char> block(1 << 20);
+    std::string line;
+    size_t lines = 0;
+    auto emit = [&]() {
+        const char* field[8];
+        int n = 0;
+        for (size_t i = 0; i < line.size();) {
+            while (i < line.size() && std::isspace((unsigned char)line[i])) line[i++] = '\0';
+            if (i >= line.size()) break;
+            if (n < 8) field[n++] = &line[i];
+            while (i < line.size() && !std::isspace((unsigned char)line[i])) i++;
+        }
+        lines++;
+        if (n > 0) fn(field, n);
+        line.clear();
+    };
+    while (f) {
+        f.read(block.data(), (std::streamsize)block.size());
+        const size_t got = (size_t)f.gcount();
+        for (size_t i = 0; i < got; i++) {
+            const char c = block[i];
+            if (fp) { *fp ^= (unsigned char)c; *fp *= 1099511628211ull; }
+            if (c == '\n') emit(); else line += c;
+        }
+    }
+    if (!line.empty()) emit();
+    return lines;
 }
 
 } // namespace model_detail
@@ -138,18 +170,12 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
 
     // Unigram counts.
     const std::string uni_path = txt_dir + "/unigrams.txt";
-    const std::string uni_text = read_all(uni_path);
-    fnv(fp, uni_text);
     std::vector<double> count(d.trie.size(), 0);
-    {
-        std::istringstream in(uni_text);
-        std::string w;
-        double c;
-        while (in >> w >> c) {
-            int u = node(w);
-            if (u >= 0) count[u] = c;
-        }
-    }
+    for_each_line(uni_path, &fp, [&](const char* const* f, int n) {
+        if (n < 2) return;
+        int u = node(f[0]);
+        if (u >= 0) count[u] = std::strtod(f[1], nullptr);
+    });
     // Custom words (Dictionary::extra) that the table lacks get its smallest count, the count
     // the table already gives words never seen in the corpus.
     double floor = 0;
@@ -173,19 +199,13 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
 
     if (kind == ModelKind::Bigram || kind == ModelKind::Trigram) {
         const std::string bi_path = txt_dir + "/bigrams.txt";
-        const std::string bi_text = read_all(bi_path);
-        fnv(fp, bi_text);
         struct Pair { int u, v; double c; };
         std::vector<Pair> list;
-        {
-            std::istringstream in(bi_text);
-            std::string a, b;
-            double c;
-            while (in >> a >> b >> c) {
-                int u = node(a), v = node(b);
-                if (u >= 0 && v >= 0) list.push_back({u, v, c});
-            }
-        }
+        for_each_line(bi_path, &fp, [&](const char* const* f, int n) {
+            if (n < 3) return;
+            int u = node(f[0]), v = node(f[1]);
+            if (u >= 0 && v >= 0) list.push_back({u, v, std::strtod(f[2], nullptr)});
+        });
         // Per first word: the count the listed pairs take, and the unigram mass of the words
         // they lead to.  c(w₁) comes from a separate count list, so it is raised if needed
         // to leave at least 5% of the mass for unlisted pairs.
@@ -203,65 +223,57 @@ inline LanguageModel load_model(ModelKind kind, const Dictionary& d, const std::
         if (d.trie.size() >= (1u << 21)) throw std::runtime_error("trie too large for trigram keys");
         // Context counts c(w₁ w₂).
         const std::string ctx_path = txt_dir + "/trigram_contexts.txt";
-        const std::string ctx_text = read_all(ctx_path);
-        fnv(fp, ctx_text);
+        const size_t n_ctx = for_each_line(ctx_path, nullptr, [](const char* const*, int) {});
         PairTable ctx_count;
-        size_t n_ctx = 0;
-        for (char c : ctx_text) n_ctx += c == '\n';
         ctx_count.reserve(n_ctx);
-        {
-            std::istringstream in(ctx_text);
-            std::string a, b;
-            double c;
-            while (in >> a >> b >> c) {
-                int u = node(a), v = node(b);
-                if (u >= 0 && v >= 0) ctx_count.put(PairTable::key(u, v), c);
-            }
-        }
-        // Trigram counts; the first line holds the discount.
-        const std::string tri_path = txt_dir + "/trigrams.txt";
-        const std::string tri_text = read_all(tri_path);
-        fnv(fp, tri_text);
-        std::istringstream in(tri_text);
-        std::string hash_sign, word;
-        double D = -1;
-        if (!(in >> hash_sign >> word >> D) || hash_sign != "#" || word != "discount" || D < 0 || D >= 1)
-            throw std::runtime_error(tri_path + ": first line must be \"# discount D\"");
-        struct Tri { int u, v, w; double c; };
-        std::vector<Tri> list;
-        {
-            std::string a, b, c;
-            double n;
-            while (in >> a >> b >> c >> n) {
-                int u = node(a), v = node(b), w = node(c);
-                if (u >= 0 && v >= 0 && w >= 0) list.push_back({u, v, w, n});
-            }
-        }
-        // Per context: the discounted mass of the listed trigrams, and the bigram mass of
+        for_each_line(ctx_path, &fp, [&](const char* const* f, int n) {
+            if (n < 3) return;
+            int u = node(f[0]), v = node(f[1]);
+            if (u >= 0 && v >= 0) ctx_count.put(PairTable::key(u, v), std::strtod(f[2], nullptr));
+        });
+        // Trigram counts; the first line holds the discount.  The lines of a context are
+        // consecutive (the table is sorted), so its sums are kept in two numbers while its
+        // lines are read: the discounted mass of the listed trigrams, and the bigram mass of
         // the words they lead to; α(w₁ w₂) = (1 − listed) / (1 − listed_bigram).
-        PairTable listed, listed_bi;
-        listed.reserve(n_ctx);
-        listed_bi.reserve(n_ctx);
-        auto add = [](PairTable& t, uint64_t k, double x) {
-            const double* p = t.get(k);
-            t.put(k, (p ? *p : 0) + x);
-        };
-        m.triples.reserve(list.size());
-        for (const auto& t : list) {
-            const uint64_t k = PairTable::key(t.u, t.v);
-            const double* c12 = ctx_count.get(k);
-            if (!c12 || *c12 < t.c) throw std::runtime_error(tri_path + ": context count missing or too small");
-            const double p = (t.c - D) / *c12;
-            m.triples.put(PairTable::key(t.u, t.v, t.w), std::log(p));
-            add(listed, k, p);
-            add(listed_bi, k, std::exp(m.bi(t.v, t.w)));
-        }
+        const std::string tri_path = txt_dir + "/trigrams.txt";
+        const size_t n_tri = for_each_line(tri_path, nullptr, [](const char* const*, int) {});
+        m.triples.reserve(n_tri);
         m.context.reserve(n_ctx);
-        for (const auto& t : list) {
-            const uint64_t k = PairTable::key(t.u, t.v);
-            if (m.context.get(k)) continue;
-            m.context.put(k, std::log((1 - *listed.get(k)) / std::max(1e-12, 1 - *listed_bi.get(k))));
-        }
+        double D = -1;
+        bool header = true;
+        uint64_t cur = 0;                  // the context being read (0: none)
+        double listed = 0, listed_bi = 0;
+        auto close_context = [&]() {
+            if (cur) m.context.put(cur, std::log((1 - listed) / std::max(1e-12, 1 - listed_bi)));
+            cur = 0;
+            listed = listed_bi = 0;
+        };
+        for_each_line(tri_path, &fp, [&](const char* const* f, int n) {
+            if (header) {
+                header = false;
+                if (n == 3 && std::string(f[0]) == "#" && std::string(f[1]) == "discount") D = std::strtod(f[2], nullptr);
+                if (D < 0 || D >= 1) throw std::runtime_error(tri_path + ": first line must be \"# discount D\"");
+                return;
+            }
+            if (n < 4) return;
+            const int u = node(f[0]), v = node(f[1]), w = node(f[2]);
+            if (u < 0 || v < 0 || w < 0) return;
+            const double c = std::strtod(f[3], nullptr);
+            const uint64_t k = PairTable::key(u, v);
+            if (k != cur) {
+                close_context();
+                if (m.context.get(k)) throw std::runtime_error(tri_path + ": the lines of a context must be consecutive");
+                cur = k;
+            }
+            const double* c12 = ctx_count.get(k);
+            if (!c12 || *c12 < c) throw std::runtime_error(tri_path + ": context count missing or too small");
+            const double p = (c - D) / *c12;
+            m.triples.put(PairTable::key(u, v, w), std::log(p));
+            listed += p;
+            listed_bi += std::exp(m.bi(v, w));
+        });
+        close_context();
+        if (D < 0) throw std::runtime_error(tri_path + ": first line must be \"# discount D\"");
     }
     char buf[32];
     std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)fp);

@@ -255,6 +255,20 @@ int main()
                   "crack_top, split depth " + std::to_string(depth) + ": the index's best " + std::to_string(top) +
                   " of " + std::to_string(isum.count) + ", same counts");
         }
+        // A memory limit so small that parts are refined (to 3+ prefix letters): same list.
+        {
+            CrackOptions co;
+            co.threads = threads;
+            co.max_key_length = 7;
+            co.top = top;
+            co.max_bytes = 300'000;
+            const CrackResult got = crack_top(cipher, dict, trigram, co);
+            bool same = got.best.size() == want.size();
+            for (size_t i = 0; same && i < want.size(); i++)
+                same = got.best[i].key == want[i].key && got.best[i].score == want[i].score;
+            check(same && got.summary.per_key_length == isum.per_key_length,
+                  "crack_top, columns limited to 300 kB (parts refined): the same list and counts");
+        }
         // Over the limit: the last key length with candidates is skipped, as by build_index.
         CrackOptions lim;
         lim.threads = threads;

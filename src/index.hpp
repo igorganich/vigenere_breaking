@@ -75,6 +75,8 @@ struct CrackOptions {
     size_t top            = 10000;           // candidates kept
     int    split_depth    = 0;               // key lengths 5+ are searched in A^depth parts
     size_t buffer         = 8'000'000;       // SearchOptions::buffer
+    size_t max_bytes      = 0;               // SearchOptions::max_bytes: a part whose columns
+                                             // outgrow it is searched in 26 smaller parts
     // Called after every part; returning false stops the run (CrackResult::stopped).
     std::function<bool(const CrackProgress&)> progress;
 };
@@ -107,7 +109,7 @@ bool better(const ScoredRecord& a, const ScoredRecord& b);
 class CrackSession {
 public:
     CrackSession(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
-                 size_t top, size_t buffer = 8'000'000, int threads = 1);
+                 size_t top, size_t buffer = 8'000'000, int threads = 1, size_t max_bytes = 0);
 
     // The units of key lengths 1..min(max_key_length, len - 1), shortest key first; key
     // lengths 5+ are split into A^split_depth parts.  Key lengths whose ciphertext repeats
@@ -118,10 +120,14 @@ public:
         size_t found = 0;      // keys the search found (stops just over `limit`)
         size_t kept  = 0;      // of them, not a repeat of a shorter key: the candidates
         bool   over  = false;  // more than `limit` keys; drop() the key length
+        bool   too_big = false;   // over max_bytes, nothing kept: search refine(unit) instead
         SearchStats stats;
     };
     // Search one unit and keep the best of its candidates.
     UnitResult run(const CrackUnit& unit, size_t limit);
+    // The A units of a unit's key prefixes one letter longer (they cover the same keys).
+    // Throws std::runtime_error if the prefix is already the whole key.
+    std::vector<CrackUnit> refine(const CrackUnit& unit) const;
     // Forget what was kept for a key length (it went over the limit).
     void drop(int key_length);
     // The best kept for a key length, best first.
@@ -135,7 +141,7 @@ private:
     std::string          cipher_;
     const Dictionary&    dict_;
     const LanguageModel& model_;
-    size_t top_, buffer_;
+    size_t top_, buffer_, max_bytes_;
     int    threads_;
     std::vector<std::vector<ScoredRecord>> heaps_;   // per key length: heap, worst at the front
 };

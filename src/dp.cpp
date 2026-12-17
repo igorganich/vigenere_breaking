@@ -88,6 +88,7 @@ struct Problem {
     int                A;     // alphabet size
     std::vector<int>   prefix;   // fixed key letters of the first columns (find_keys)
     size_t             buffer;   // states collected before deduplication (SearchOptions)
+    size_t             max_bytes;   // memory the stored columns may take, 0: no limit
     bool allowed(int j, int k) const { return j >= (int)prefix.size() || prefix[j] == k; }
 };
 
@@ -284,6 +285,15 @@ private:
     size_t         clean_ = 0;
 };
 
+// Memory of a stored column: its codes, their live sets and the track tables.
+template <int M, class Mask>
+size_t column_bytes(const Layer<M>& l, int T)
+{
+    size_t b = l.codes.size() * (sizeof(Code<M>) + sizeof(Mask));
+    for (int t = 0; t < T; t++) b += l.track[t].size() * sizeof(uint64_t);
+    return b;
+}
+
 template <int M, class Mask>
 size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sink, SearchStats* stats)
 {
@@ -335,12 +345,17 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
         }
         if (next.size() == 0) return 0;
         layers.push_back(std::move(next));
+        if (P.max_bytes) {
+            size_t bytes = 0;
+            for (const auto& l : layers) bytes += column_bytes<M, Mask>(l, T);
+            if (bytes > P.max_bytes) {
+                if (stats) { stats->too_big = true; stats->forward_s = seconds_since(t0); }
+                return 0;
+            }
+        }
     }
     if (stats) {
-        for (const auto& l : layers) {
-            stats->layer_bytes += l.codes.size() * (sizeof(Code<M>) + sizeof(Mask));   // + its live set
-            for (int t = 0; t < T; t++) stats->layer_bytes += l.track[t].size() * sizeof(uint64_t);
-        }
+        for (const auto& l : layers) stats->layer_bytes += column_bytes<M, Mask>(l, T);
         stats->forward_s = seconds_since(t0);
         t0 = std::chrono::steady_clock::now();
     }
@@ -507,7 +522,7 @@ size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
     if (key_len <= 4)     // at most 33^4 = 1.2 million keys
         return brute_force(cipher, key_len, dict, threads, limit, sink, stats, prefix);
     Problem P{cipher, dict, n, key_len, (n + key_len - 1) / key_len, {}, dict.alphabet.size(), prefix,
-              std::max<size_t>(opt.buffer, 1024)};
+              std::max<size_t>(opt.buffer, 1024), opt.max_bytes};
     for (int t = 0; t < P.T; t++) P.len.push_back(std::min(key_len, n - t * key_len));
     switch (P.T) {                       // n <= 25 and key_len >= 5: 2..5 tracks
         case 2:  return run<2>(P, threads, limit, sink, stats);

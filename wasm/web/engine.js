@@ -24,8 +24,12 @@
   class CrackRun {
     constructor(M, text, opts = {}) {
       this.M = M;
-      this.opts = Object.assign({maxKeyLength: 12, depth: 2, top: 1000, buffer: 1e6, maxCandidates: 1e9}, opts);
-      const plan = call(M.start(text, this.opts.maxKeyLength, this.opts.depth, this.opts.top, this.opts.buffer));
+      this.opts = Object.assign({maxKeyLength: 12, depth: 2, top: 1000, buffer: 1e6, maxCandidates: 1e9,
+                                 maxBytes: 0}, opts);
+      const plan = call(M.start(text, this.opts.maxKeyLength, this.opts.depth, this.opts.top, this.opts.buffer,
+                                this.opts.maxBytes));
+      this.alphabet = plan.alphabet;
+      this.refined = 0;                        // parts split further to fit maxBytes
       this.cipher = plan.cipher;
       this.units = plan.units;                 // [kl, depth, part, parts]
       this.notes = plan.notes.slice();
@@ -52,8 +56,20 @@
       const c = this.cur;
       if (!c.over) {
         const r = call(this.M.run(kl, depth, part, parts, c.room - Math.min(c.room, c.found)));
-        c.found += r.found; c.kept += r.kept; c.over = r.over;
         this.ms += r.ms;
+        if (r.tooBig) {
+          // Too big for the memory limit: search its parts with one more key letter fixed
+          // next (they cover the same keys).  Nothing was kept from it.
+          if (depth >= kl) throw new Error(`key length ${kl} does not fit in the memory limit`);
+          const A = this.alphabet, step = A ** depth, finer = [];
+          for (let x = 0; x < A; x++) finer.push([kl, depth + 1, part + x * step, parts * A]);
+          this.units.splice(this.i + 1, 0, ...finer);
+          c.parts += A - 1;
+          this.refined++;
+          this.i++;
+          return true;
+        }
+        c.found += r.found; c.kept += r.kept; c.over = r.over;
         this.peakColumnsMB = Math.max(this.peakColumnsMB, r.columnsMB);
       }
       c.done++;
@@ -107,6 +123,7 @@
         complete: this.done(),
         seconds: (Date.now() - this.started) / 1000,
         searchSeconds: this.ms / 1000,
+        refined: this.refined,
         peakColumnsMB: this.peakColumnsMB,
         heapMB: this.M.heapMB(),
       };
