@@ -70,6 +70,7 @@
       <label>Dedup buffer (states) <input id="buffer" type="number" min="1000" value="1000000"></label>
       <label>Max candidates <input id="maxcand" type="number" min="1" value="1000000000"></label>
       <label>Search memory limit (MB) <input id="maxmb" type="number" min="0" value="64"></label>
+      <label>Workers <input id="workers" type="number" min="1" max="32" value="1"></label>
     </div>
     <div class="row">
       <button id="start" class="primary" disabled>Loading…</button>
@@ -87,11 +88,11 @@
 
   <section class="panel">
     <div class="stats">
-      <div class="stat"><div class="v" id="s-kl">–</div><div class="k">key length</div></div>
-      <div class="stat"><div class="v" id="s-part">–</div><div class="k">part</div></div>
+      <div class="stat"><div class="v" id="s-kl">–</div><div class="k">key lengths searched</div></div>
+      <div class="stat"><div class="v" id="s-part">–</div><div class="k">parts done</div></div>
       <div class="stat"><div class="v" id="s-cand">–</div><div class="k">candidates</div></div>
       <div class="stat"><div class="v" id="s-time">–</div><div class="k">elapsed</div></div>
-      <div class="stat"><div class="v" id="s-mem">–</div><div class="k">WebAssembly memory</div></div>
+      <div class="stat"><div class="v" id="s-mem">–</div><div class="k">WebAssembly memory, all workers</div></div>
     </div>
   </section>
 
@@ -105,101 +106,94 @@
     <ul class="notes" id="notes"></ul>
   </section>
 </main>
+<script src="pool.js"></script>
 <script>
   'use strict';
   const $ = (id) => document.getElementById(id);
   const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
   const DATA = new URL('../../txt', location.href).href;   // served from the repository root
-  let worker = null, loadedLang = null, running = false, showRows = 50;
+  const {WorkerPool, autoWorkers} = VigenerePool;
+  let pool = null, loaded = null, running = false, showRows = 50;
+  window.lastResult = null;                                  // for scripted checks
 
+  $('workers').value = autoWorkers();
   $('device').textContent = `This device: ${navigator.hardwareConcurrency || '?'} threads` +
-    (navigator.deviceMemory ? `, about ${navigator.deviceMemory} GB memory` : '') + '.';
+    (navigator.deviceMemory ? `, about ${navigator.deviceMemory} GB memory` : '') +
+    `; ${autoWorkers()} worker(s) suggested.`;
 
   function status(msg, err) { $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
   function setBusy(b) {
     running = b;
-    $('start').disabled = b || !loadedLang; $('start').textContent = 'Start';
+    $('start').disabled = b; $('start').textContent = 'Start';
     $('cancel').disabled = !b;
   }
 
-  function startWorker() {
-    worker = new Worker('worker.js');
-    worker.onmessage = (e) => {
-      const m = e.data;
-      if (m.type === 'loaded') {
-        loadedLang = $('lang').value;
-        $('s-mem').textContent = m.heapMB.toFixed(0) + ' MB';
-        status(`Loaded ${fmt(m.words)} words in ${m.seconds.toFixed(1)} s.`);
-        setBusy(false);
-        if (pending) { const p = pending; pending = null; crack(p); }
-      } else if (m.type === 'progress') {
-        $('s-kl').textContent = m.keyLength ?? '–';
-        $('s-part').textContent = m.parts ? `${fmt(m.part)} / ${fmt(m.parts)}` : '–';
-        $('s-cand').textContent = fmt(m.candidates);
-        $('s-time').textContent = m.seconds.toFixed(1) + ' s';
-        $('s-mem').textContent = m.heapMB.toFixed(0) + ' MB';
-        $('bar').style.width = (100 * m.unit / Math.max(1, m.units)).toFixed(1) + '%';
-        if (m.cipher) status(`Searching ${m.cipher}…`);
-      } else if (m.type === 'result') {
-        show(m.result);
-        setBusy(false);
-      } else if (m.type === 'error') {
-        status(m.message, true);
-        setBusy(false);
-      }
-    };
-    worker.onerror = (e) => { status('Worker error: ' + e.message, true); setBusy(false); };
+  // A pool of the chosen size with the chosen language loaded; reused while both stay.
+  async function ready() {
+    const lang = $('lang').value, n = Math.max(1, +$('workers').value || 1);
+    if (pool && loaded === `${lang}/${n}`) return;
+    if (pool) pool.terminate();
+    loaded = null;
+    pool = new WorkerPool(n);
+    status(`Loading the ${lang} word list and tables into ${n} worker(s)…`);
+    const t0 = performance.now();
+    const r = await pool.load(lang, DATA);
+    loaded = `${lang}/${n}`;
+    $('s-mem').textContent = r.heapMB.toFixed(0) + ' MB';
+    status(`Loaded ${fmt(r.words)} words into ${n} worker(s) in ${((performance.now() - t0) / 1000).toFixed(1)} s.`);
   }
 
-  function load(lang) {
-    loadedLang = null;
-    $('start').disabled = true; $('start').textContent = 'Loading…';
-    status(`Loading ${lang} word list and tables…`);
-    worker.postMessage({type: 'load', lang, base: DATA});
-  }
-
-  let pending = null;
-  function crack(p) {
-    $('rows').innerHTML = ''; $('notes').innerHTML = ''; $('bar').style.width = '0';
-    setBusy(true);
-    worker.postMessage({type: 'crack', text: p.text, opts: p.opts});
+  function progress(m) {
+    $('s-kl').textContent = m.keyLengths.length ? m.keyLengths.join(', ') : '–';
+    $('s-part').textContent = `${fmt(m.unit)} / ${fmt(m.units)}`;
+    $('s-cand').textContent = fmt(m.candidates);
+    $('s-time').textContent = m.seconds.toFixed(1) + ' s';
+    $('s-mem').textContent = m.heapMB.toFixed(0) + ' MB';
+    $('bar').style.width = (100 * m.unit / Math.max(1, m.units)).toFixed(1) + '%';
   }
 
   function show(r) {
-    $('bar').style.width = r.complete ? '100%' : $('bar').style.width;
+    window.lastResult = r;
+    if (r.complete) $('bar').style.width = '100%';
     const rows = r.best.slice(0, showRows).map(c =>
       `<tr><td class="num">${c.rank}</td><td class="mono">${esc(c.key)}</td><td>${esc(c.words)}</td>` +
       `<td class="num">${c.score.toFixed(2)}</td></tr>`).join('');
     $('rows').innerHTML = rows || '<tr><td colspan="4" style="color:var(--muted)">No candidates.</td></tr>';
     const notes = r.notes.slice();
     notes.unshift(`Candidates per key length: ${r.perKeyLength.map(([k, n]) => `${k}: ${fmt(n)}`).join(', ')}` +
-                  (r.partial ? ` (key length ${r.partial.keyLength}: ${fmt(r.partial.parts)} of ${fmt(r.partial.of)} parts searched)` : ''));
+                  (r.partial ? ' (' + r.partial.map(p => `key length ${p.keyLength}: ${fmt(p.parts)} of ${fmt(p.of)} parts searched`).join('; ') + ')' : ''));
     $('notes').innerHTML = notes.map(n => `<li>${esc(n)}</li>`).join('');
     $('s-cand').textContent = fmt(r.candidates);
     $('s-mem').textContent = r.heapMB.toFixed(0) + ' MB';
     $('s-time').textContent = r.seconds.toFixed(1) + ' s';
     status((r.cancelled ? 'Cancelled: best of what was searched. ' : `Done: ${fmt(r.candidates)} candidates. `) +
-           `${r.seconds.toFixed(1)} s, largest search part ${r.peakColumnsMB.toFixed(1)} MB of columns` +
+           `${r.seconds.toFixed(1)} s on ${r.workers} worker(s), largest search part ${r.peakColumnsMB.toFixed(1)} MB of columns` +
            (r.refined ? `, ${fmt(r.refined)} parts split further to fit the memory limit.` : '.'));
   }
   function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]); }
 
-  $('start').onclick = () => {
-    const p = {text: $('text').value, opts: {
-      maxKeyLength: +$('maxkl').value, depth: +$('depth').value, top: +$('top').value,
-      buffer: +$('buffer').value, maxCandidates: +$('maxcand').value, maxBytes: +$('maxmb').value * 1e6}};
-    if (loadedLang !== $('lang').value) { pending = p; load($('lang').value); } else crack(p);
-  };
-  $('cancel').onclick = () => { worker.postMessage({type: 'cancel'}); status('Cancelling after the current part…'); };
-  $('lang').onchange = () => { if (!running) load($('lang').value); };
+  async function start() {
+    const opts = {maxKeyLength: +$('maxkl').value, depth: +$('depth').value, top: +$('top').value,
+                  buffer: +$('buffer').value, maxCandidates: +$('maxcand').value, maxBytes: +$('maxmb').value * 1e6};
+    setBusy(true);
+    try {
+      await ready();
+      $('rows').innerHTML = ''; $('notes').innerHTML = ''; $('bar').style.width = '0';
+      status('Searching…');
+      show(await pool.crack($('text').value, opts, progress));
+    } catch (e) {
+      status(String(e.message || e), true);
+    }
+    setBusy(false);
+  }
+
+  $('start').onclick = start;
+  $('cancel').onclick = () => { if (pool) pool.cancel(); status('Cancelling after the parts being searched…'); };
   document.querySelectorAll('.examples button').forEach(b => b.onclick = () => {
     if (running) return;
-    $('text').value = b.dataset.text; $('maxkl').value = b.dataset.kl;
-    if ($('lang').value !== b.dataset.lang) { $('lang').value = b.dataset.lang; load(b.dataset.lang); }
+    $('text').value = b.dataset.text; $('maxkl').value = b.dataset.kl; $('lang').value = b.dataset.lang;
   });
-
-  startWorker();
-  load($('lang').value);
+  setBusy(false);
 </script>
 </body>
 </html>

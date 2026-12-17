@@ -1,64 +1,60 @@
-// Web Worker: loads a language into the WebAssembly module and runs the search unit by
-// unit (engine.js), in slices of about 200 ms, so progress reaches the page and a cancel
-// message is seen between units.
+// Web Worker: one WebAssembly module (wasm/api.cpp) serving requests from the page's pool
+// (pool.js).  Every request carries an id, and its reply the same id.  The search runs one
+// part per request, so the page decides which worker searches what.
 //
-// Messages in:  {type: 'load', lang, base}   base: URL of the txt/ folder
-//               {type: 'crack', text, opts}  opts as CrackRun's
-//               {type: 'cancel'}
-// Messages out: {type: 'loaded', words, seconds, heapMB} | {type: 'progress', ...}
-//               {type: 'result', result} | {type: 'error', message}
-importScripts('vigenere.js', 'engine.js');
+//   {id, type: 'load', lang, files: {name: ArrayBuffer}}  -> {id, words, heapMB}
+//   {id, type: 'start', text, opts}                       -> {id, plan}   (a new search)
+//   {id, type: 'run', unit: [kl, depth, part, parts], limit} -> {id, r, heapMB}
+//   {id, type: 'drop', kl}                                -> {id}
+//   {id, type: 'best', kls}                               -> {id, lists: {kl: [[score, record], ...]}}
+//   {id, type: 'describe', records}                       -> {id, list}
+//   Errors: {id, error}
+importScripts('vigenere.js');
 
-const FILES = ['words.txt', 'unigrams.txt', 'bigrams.txt', 'trigrams.txt', 'trigram_contexts.txt', 'display.txt'];
-const SLICE_MS = 200;
-let M = null, run = null, cancelled = false;
+let M = null;
 
-async function load(lang, base) {
-  const t0 = performance.now();
-  if (!M) M = await VigenereModule();
-  M.FS.mkdirTree('/data/' + lang);
-  for (const f of FILES) {
-    const res = await fetch(`${base}/${lang}/${f}`);
-    if (!res.ok) {
-      if (f === 'display.txt') continue;          // optional
-      throw new Error(`cannot fetch ${lang}/${f} (${res.status})`);
+function call(json) {
+  const v = JSON.parse(json);
+  if (v && v.error) throw new Error(v.error);
+  return v;
+}
+
+const handlers = {
+  async load(m) {
+    if (!M) M = await VigenereModule();
+    M.FS.mkdirTree('/data/' + m.lang);
+    for (const [name, buf] of Object.entries(m.files)) M.FS.writeFile(`/data/${m.lang}/${name}`, new Uint8Array(buf));
+    try {
+      const r = call(M.load(m.lang));
+      return {words: r.words, heapMB: M.heapMB()};
+    } finally {
+      for (const name of Object.keys(m.files)) { try { M.FS.unlink(`/data/${m.lang}/${name}`); } catch (e) {} }
     }
-    M.FS.writeFile(`/data/${lang}/${f}`, new Uint8Array(await res.arrayBuffer()));
-  }
-  const r = JSON.parse(M.load(lang));
-  for (const f of FILES) { try { M.FS.unlink(`/data/${lang}/${f}`); } catch (e) {} }   // parsed; free the copies
-  if (r.error) throw new Error(r.error);
-  postMessage({type: 'loaded', words: r.words, seconds: (performance.now() - t0) / 1000, heapMB: M.heapMB()});
-}
-
-function slice() {
-  try {
-    const end = performance.now() + SLICE_MS;
-    let more = true;
-    while (more && !cancelled && performance.now() < end) more = run.step();
-    postMessage(Object.assign({type: 'progress'}, run.progress()));
-    if (more && !cancelled) { setTimeout(slice, 0); return; }
-    const result = run.result();
-    result.cancelled = cancelled;
-    postMessage({type: 'result', result});
-  } catch (e) {
-    postMessage({type: 'error', message: String(e.message || e)});
-  }
-  run = null;
-}
+  },
+  start(m) {
+    const o = m.opts;
+    return {plan: call(M.start(m.text, o.maxKeyLength, o.depth, o.top, o.buffer, o.maxBytes))};
+  },
+  run(m) {
+    const [kl, depth, part, parts] = m.unit;
+    return {r: call(M.run(kl, depth, part, parts, m.limit)), heapMB: M.heapMB()};
+  },
+  drop(m) { call(M.drop(m.kl)); return {}; },
+  best(m) {
+    const lists = {};
+    for (const kl of m.kls) lists[kl] = call(M.best(kl));
+    return {lists};
+  },
+  describe(m) { return {list: call(M.describe(JSON.stringify(m.records)))}; },
+};
 
 onmessage = async (e) => {
   const m = e.data;
   try {
-    if (m.type === 'load') await load(m.lang, m.base);
-    else if (m.type === 'crack') {
-      if (!M) throw new Error('no language loaded');
-      cancelled = false;
-      run = new VigenereEngine.CrackRun(M, m.text, m.opts);
-      postMessage(Object.assign({type: 'progress', cipher: run.cipher}, run.progress()));
-      setTimeout(slice, 0);
-    } else if (m.type === 'cancel') cancelled = true;
+    if (!M && m.type !== 'load') throw new Error('no language loaded');
+    const out = await handlers[m.type](m);
+    postMessage(Object.assign({id: m.id}, out));
   } catch (err) {
-    postMessage({type: 'error', message: String(err.message || err)});
+    postMessage({id: m.id, error: String(err.message || err)});
   }
 };

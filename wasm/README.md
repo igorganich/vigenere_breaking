@@ -11,9 +11,13 @@ included.
   first key letter or pair of letters (`SearchOptions::prefix`). The parts find the same keys
   as the whole search, each once. On 25 letters with key length 12 the whole search needs
   3.6 GB; in 676 parts the whole process peaks at about 210 MB natively.
-- **Units.** The worker runs one part at a time (`CrackSession`, `wasm/api.cpp`) and gets back
-  to its event loop in between, so progress is shown and a run can be cancelled; the best so
-  far is kept. Units could also be spread over several workers whose lists are merged.
+- **Units and workers.** A worker searches one part per request (`CrackSession`,
+  `wasm/api.cpp`). The page (`pool.js`) keeps the queue of parts and hands them to several
+  workers, each with its own WebAssembly module and about 190 MB; it merges their best lists at
+  the end. Key lengths are skipped for too many candidates exactly as in the sequential search.
+  Progress is shown and a run can be cancelled; the best of what was searched is kept. The
+  default number of workers comes from the device (cores, and memory where the browser tells
+  it: Chromium); it is 2 at most on phones that do not.
 - **A memory limit per part.** A part whose columns would outgrow `SearchOptions::max_bytes`
   stops as soon as the column being built would take more, before it hands out any key, and is searched again as 26 parts with one more key letter
   fixed (the test page's "search memory limit", default 64 MB). Only heavy parts pay for the
@@ -24,7 +28,8 @@ included.
 
 Measured in Node (one worker, this desktop), 25 letters with key lengths 1-12, 152 million
 candidates, the same list as native: 32 minutes and 187 MB of WebAssembly memory with the
-64 MB limit (35 parts split further); 28 minutes and 519 MB without it.
+64 MB limit (35 parts split further); 28 minutes and 519 MB without it. In the browser with 8
+workers: 4.4 minutes and 1.5 GB in all (187 MB per worker), the same list.
 
 The list is the same as the native one: `bash wasm/test.sh` compares the best candidates of the
 WebAssembly build (run in Node) with `bin/vigenere crack` for a ciphertext.
@@ -39,12 +44,12 @@ python3 -m http.server 8765   # from the repository root, then open
 ```
 
 The test page (`wasm/web/index.html`) loads the word list and tables of a language from `txt/`
-and searches a ciphertext in a Web Worker (`worker.js`, driving `engine.js`), with live progress,
-cancel and the best candidates.
+once, hands them to its workers (`worker.js`, driven by `pool.js`), and searches a ciphertext
+with live progress, cancel and the best candidates. `engine.js` is the same search on one
+module without workers, used by `wasm/test_node.js`.
 
 ## Not yet done
 
 - The tables are downloaded as text, about 30 MB (less compressed).
-- One worker. Several workers, each with its own module, would split the units.
 - Calibration: choosing the split depth, buffer and number of workers from the device.
 - Not measured on a phone yet.
