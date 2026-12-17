@@ -249,22 +249,34 @@ struct Layer {
     size_t   size() const { return codes.size(); }
 };
 
+// Thrown by SortedSet when it would outgrow its capacity limit.
+struct TooBig {};
+
 // Sorted, unique values, collected in batches of at most `batch` new values: a full batch is
 // sorted, deduplicated and merged into the values so far from the back, so the extra memory
-// is one batch, not a copy of the whole set.  The storage grows by a quarter at a time.
+// is one batch, not a copy of the whole set.  The storage grows by a quarter at a time, and
+// never beyond `max_values` (raw values, duplicates of the current batch included): past it,
+// add() throws TooBig, before the memory is taken.
 template <class V>
 class SortedSet {
 public:
-    explicit SortedSet(size_t batch) : batch_(std::max<size_t>(batch, 16)) {}
+    explicit SortedSet(size_t batch, size_t max_values = SIZE_MAX)
+        : batch_(std::max<size_t>(batch, 16)), max_(max_values) {}
     void add(V x) {
-        if (v_.size() == v_.capacity()) v_.reserve(v_.size() + std::max(batch_, v_.size() / 4));
+        if (v_.size() == v_.capacity()) {
+            compact();                                  // make room from the batch first
+            if (v_.size() == v_.capacity()) {
+                if (v_.capacity() >= max_) throw TooBig{};
+                v_.reserve(std::min(max_, v_.size() + std::max(batch_, v_.size() / 4)));
+            }
+        }
         v_.push_back(x);
         if (v_.size() - clean_ >= batch_) compact();
     }
     std::vector<V> take() {
         compact();
         std::vector<V>().swap(tmp_);
-        if (v_.capacity() - v_.size() > v_.size() / 8) v_.shrink_to_fit();
+        if (v_.capacity() - v_.size() > v_.size() / 2) v_.shrink_to_fit();   // a copy: only if it saves much
         return std::move(v_);
     }
 private:
@@ -280,7 +292,7 @@ private:
         clean_ = v_.size();
         tmp_.clear();
     }
-    size_t         batch_;
+    size_t         batch_, max_;
     std::vector<V> v_, tmp_;
     size_t         clean_ = 0;
 };
@@ -335,8 +347,23 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
             next.set_tracks(std::move(tables), T);
         }
         {
-            SortedSet<Code<M>> codes(P.buffer);
-            each_successor([&](const State<M>& o){ codes.add(next.encode(o, T)); });
+            // With a memory limit, the codes may only take what the stored columns and this
+            // column's track tables leave of it (counting their live sets to come).
+            size_t max_codes = SIZE_MAX;
+            if (P.max_bytes) {
+                size_t used = 0;
+                for (const auto& l : layers) used += column_bytes<M, Mask>(l, T);
+                for (int t = 0; t < T; t++) used += next.track[t].size() * sizeof(uint64_t);
+                const size_t room = P.max_bytes - std::min(P.max_bytes, used);
+                max_codes = room / (sizeof(Code<M>) + sizeof(Mask));
+            }
+            SortedSet<Code<M>> codes(std::min(P.buffer, std::max<size_t>(max_codes / 4, 16)), max_codes);
+            try {
+                each_successor([&](const State<M>& o){ codes.add(next.encode(o, T)); });
+            } catch (const TooBig&) {
+                if (stats) { stats->too_big = true; stats->forward_s = seconds_since(t0); }
+                return 0;
+            }
             next.codes = codes.take();
         }
         if (stats) {

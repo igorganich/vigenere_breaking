@@ -14,8 +14,8 @@ included.
 - **Units.** The worker runs one part at a time (`CrackSession`, `wasm/api.cpp`) and gets back
   to its event loop in between, so progress is shown and a run can be cancelled; the best so
   far is kept. Units could also be spread over several workers whose lists are merged.
-- **A memory limit per part.** A part whose stored columns outgrow `SearchOptions::max_bytes`
-  stops before it hands out any key and is searched again as 26 parts with one more key letter
+- **A memory limit per part.** A part whose columns would outgrow `SearchOptions::max_bytes`
+  stops as soon as the column being built would take more, before it hands out any key, and is searched again as 26 parts with one more key letter
   fixed (the test page's "search memory limit", default 64 MB). Only heavy parts pay for the
   finer split.
 - **Small buffers.** `SearchOptions::buffer` bounds the states held before deduplication.
@@ -23,7 +23,7 @@ included.
   English tables takes 108 MB of WebAssembly memory (it was 250 MB).
 
 Measured in Node (one worker, this desktop), 25 letters with key lengths 1-12, 152 million
-candidates, the same list as native: 36 minutes and 269 MB of WebAssembly memory with the
+candidates, the same list as native: 32 minutes and 187 MB of WebAssembly memory with the
 64 MB limit (35 parts split further); 28 minutes and 519 MB without it.
 
 The list is the same as the native one: `bash wasm/test.sh` compares the best candidates of the
@@ -44,9 +44,6 @@ cancel and the best candidates.
 
 ## Not yet done
 
-- The memory limit is checked once a column is complete, so the column that crosses it can be
-  several times the limit: checking while it is built would bring the peak closer to
-  108 MB + the limit. WebAssembly never gives memory back, so every peak counts.
 - The tables are downloaded as text, about 30 MB (less compressed).
 - One worker. Several workers, each with its own module, would split the units.
 - Calibration: choosing the split depth, buffer and number of workers from the device.
