@@ -160,7 +160,7 @@ int main()
                 for (int p = 0; p < parts; p++) {
                     std::vector<int> prefix;
                     for (int i = 0, q = p; i < depth; i++, q /= 26) prefix.push_back(q % 26);
-                    for (uint64_t k : find_keys(cipher, kl, dict, threads, SIZE_MAX, nullptr, prefix)) {
+                    for (uint64_t k : find_keys(cipher, kl, dict, threads, SIZE_MAX, nullptr, {prefix})) {
                         got.push_back(k);
                         uint64_t q = k;
                         for (int x : prefix) { prefixes_ok &= (int)(q % 26) == x; q /= 26; }
@@ -224,6 +224,57 @@ int main()
     int fd = mkstemp(tmpl);
     close(fd);
     const std::string path = tmpl;
+
+    // ── crack_top: the first ranks of the index, without the index ───────────
+    // Whole and split by key prefix (26 and 676 parts), with a small dedup buffer; and the
+    // same key lengths skipped as build_index when over max_candidates.
+    {
+        const std::string cipher = encrypt("helloworld", "secret");
+        IndexOptions iopt;
+        iopt.max_key_length = 7;
+        const IndexSummary isum = build_index(cipher, dict, trigram, iopt, path);
+        IndexReader idx(path, dict, trigram);
+        const size_t top = 3000;
+        const auto want = idx.range(1, top);
+        for (int depth = 0; depth <= 2; depth++) {
+            CrackOptions co;
+            co.threads = threads;
+            co.max_key_length = 7;
+            co.top = top;
+            co.split_depth = depth;
+            co.buffer = depth == 2 ? 5000 : 8'000'000;
+            size_t calls = 0;
+            co.progress = [&](const CrackProgress&) { calls++; return true; };
+            const CrackResult got = crack_top(cipher, dict, trigram, co);
+            bool same = got.best.size() == want.size() && !got.stopped;
+            for (size_t i = 0; same && i < want.size(); i++)
+                same = got.best[i].key == want[i].key && got.best[i].score == want[i].score &&
+                       got.best[i].words == want[i].words && got.best[i].rank == i + 1;
+            check(same && got.summary.count == isum.count && got.summary.per_key_length == isum.per_key_length &&
+                  calls > 0,
+                  "crack_top, split depth " + std::to_string(depth) + ": the index's best " + std::to_string(top) +
+                  " of " + std::to_string(isum.count) + ", same counts");
+        }
+        // Over the limit: the last key length with candidates is skipped, as by build_index.
+        CrackOptions lim;
+        lim.threads = threads;
+        lim.max_key_length = 7;
+        lim.split_depth = 1;
+        lim.max_candidates = isum.count - 1;
+        IndexOptions ilim = iopt;
+        ilim.max_candidates = isum.count - 1;
+        const IndexSummary icut = build_index(cipher, dict, trigram, ilim, path);
+        const CrackResult cut = crack_top(cipher, dict, trigram, lim);
+        check(cut.summary.per_key_length == icut.per_key_length && cut.summary.notes == icut.notes,
+              "crack_top: over max_candidates skips the same key length as build_index");
+        // Stopping from the progress callback.
+        CrackOptions stop = lim;
+        stop.max_candidates = 1'000'000'000;
+        stop.progress = [](const CrackProgress& p) { return p.key_length < 6; };
+        const CrackResult part = crack_top(cipher, dict, trigram, stop);
+        check(part.stopped && !part.summary.per_key_length.empty() && part.summary.per_key_length.back().first == 6,
+              "crack_top: the progress callback stops the run");
+    }
     {
         const std::string plain = "helloworld", cipher = encrypt(plain, "code");
         IndexOptions opt;

@@ -1,8 +1,10 @@
 #pragma once
+#include "dp.hpp"
 #include "model.hpp"
 #include "tables.hpp"
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +48,98 @@ struct IndexSummary {
 IndexSummary build_index(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
                          const IndexOptions& opt, const std::string& path);
 
+struct Candidate {
+    size_t      rank;
+    std::string key, plain, words;
+    double      score;
+};
+
+// ── The best candidates without an index file ─────────────────────────────────
+//
+// For machines without much memory or a disk (a browser): the same search and ranking as
+// build_index, but only the best `top` candidates are kept, in a heap, so memory does not
+// grow with the number of candidates.  The list equals the first `top` ranks of the index
+// build_index would write.  Each key length can be searched in parts split by key prefix
+// (SearchOptions::prefix), which bounds the memory of the search itself.
+
+struct CrackProgress {
+    int    key_length;         // being searched
+    size_t part, parts;        // parts of this key length done, and in all
+    size_t candidates;         // found so far, all key lengths
+};
+
+struct CrackOptions {
+    int    threads        = 1;
+    int    max_key_length = 12;
+    size_t max_candidates = 1'000'000'000;   // as in IndexOptions: per run, all key lengths
+    size_t top            = 10000;           // candidates kept
+    int    split_depth    = 0;               // key lengths 5+ are searched in A^depth parts
+    size_t buffer         = 8'000'000;       // SearchOptions::buffer
+    // Called after every part; returning false stops the run (CrackResult::stopped).
+    std::function<bool(const CrackProgress&)> progress;
+};
+
+struct CrackResult {
+    std::vector<Candidate> best;   // rank 1 first
+    IndexSummary summary;          // candidates per key length, key lengths skipped
+    bool stopped = false;          // progress returned false; `best` covers what was searched
+};
+
+CrackResult crack_top(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
+                      const CrackOptions& opt);
+
+// The search of crack_top in units that can be run one at a time, in any order, or spread
+// over several sessions (browser workers) whose lists are then merged.  A unit is one key
+// length, or one key prefix of it; each session keeps the best `top` of every key length.
+struct CrackUnit {
+    int    key_length;
+    int    depth;              // letters of the key prefix (0: the whole key length)
+    size_t part, parts;        // the prefix, as a number base A, of A^depth
+};
+
+struct ScoredRecord {
+    double   score;
+    uint64_t record;           // the key, as stored in an index
+};
+// Better first: higher score, ties by record (the index order).
+bool better(const ScoredRecord& a, const ScoredRecord& b);
+
+class CrackSession {
+public:
+    CrackSession(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
+                 size_t top, size_t buffer = 8'000'000, int threads = 1);
+
+    // The units of key lengths 1..min(max_key_length, len - 1), shortest key first; key
+    // lengths 5+ are split into A^split_depth parts.  Key lengths whose ciphertext repeats
+    // with their period carry no information and get no units, but a note.
+    std::vector<CrackUnit> plan(int max_key_length, int split_depth, std::vector<std::string>* notes) const;
+
+    struct UnitResult {
+        size_t found = 0;      // keys the search found (stops just over `limit`)
+        size_t kept  = 0;      // of them, not a repeat of a shorter key: the candidates
+        bool   over  = false;  // more than `limit` keys; drop() the key length
+        SearchStats stats;
+    };
+    // Search one unit and keep the best of its candidates.
+    UnitResult run(const CrackUnit& unit, size_t limit);
+    // Forget what was kept for a key length (it went over the limit).
+    void drop(int key_length);
+    // The best kept for a key length, best first.
+    std::vector<ScoredRecord> best(int key_length) const;
+    // Key, plaintext, word split and score of records (rank: position + 1).
+    std::vector<Candidate> describe(const std::vector<uint64_t>& records) const;
+
+    const std::string& cipher() const { return cipher_; }
+
+private:
+    std::string          cipher_;
+    const Dictionary&    dict_;
+    const LanguageModel& model_;
+    size_t top_, buffer_;
+    int    threads_;
+    std::vector<std::vector<ScoredRecord>> heaps_;   // per key length: heap, worst at the front
+};
+
 // Rank the candidates of an existing index by `model` and write them to a new index (`out`
 // may equal `in`).  No search is repeated; sort_chunk as in IndexOptions.  Throws
 // std::runtime_error on failure.
@@ -58,11 +152,6 @@ std::string index_model_name(const std::string& path);
 // The language an index was built for ("en" for indexes older than languages).
 std::string index_lang(const std::string& path);
 
-struct Candidate {
-    size_t      rank;
-    std::string key, plain, words;
-    double      score;
-};
 
 class IndexReader {
 public:

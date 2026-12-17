@@ -87,6 +87,7 @@ struct Problem {
     std::vector<int>   len;   // letters per track
     int                A;     // alphabet size
     std::vector<int>   prefix;   // fixed key letters of the first columns (find_keys)
+    size_t             buffer;   // states collected before deduplication (SearchOptions)
     bool allowed(int j, int k) const { return j >= (int)prefix.size() || prefix[j] == k; }
 };
 
@@ -247,23 +248,40 @@ struct Layer {
     size_t   size() const { return codes.size(); }
 };
 
-// Sorted, unique values, deduplicated in batches so the raw list never grows far beyond
-// the number of distinct values.
+// Sorted, unique values, collected in batches of at most `batch` new values: a full batch is
+// sorted, deduplicated and merged into the values so far from the back, so the extra memory
+// is one batch, not a copy of the whole set.  The storage grows by a quarter at a time.
 template <class V>
 class SortedSet {
 public:
-    void add(V x) { v_.push_back(x); if (v_.size() - clean_ > 8'000'000) compact(); }
-    std::vector<V> take() { compact(); v_.shrink_to_fit(); return std::move(v_); }
+    explicit SortedSet(size_t batch) : batch_(std::max<size_t>(batch, 16)) {}
+    void add(V x) {
+        if (v_.size() == v_.capacity()) v_.reserve(v_.size() + std::max(batch_, v_.size() / 4));
+        v_.push_back(x);
+        if (v_.size() - clean_ >= batch_) compact();
+    }
+    std::vector<V> take() {
+        compact();
+        std::vector<V>().swap(tmp_);
+        if (v_.capacity() - v_.size() > v_.size() / 8) v_.shrink_to_fit();
+        return std::move(v_);
+    }
 private:
     void compact() {
+        if (v_.size() == clean_) return;
         std::sort(v_.begin() + clean_, v_.end());
-        v_.erase(std::unique(v_.begin() + clean_, v_.end()), v_.end());
-        std::inplace_merge(v_.begin(), v_.begin() + clean_, v_.end());
+        tmp_.assign(v_.begin() + clean_, std::unique(v_.begin() + clean_, v_.end()));
+        v_.resize(clean_ + tmp_.size());
+        // merge the old values [0, clean_) and the batch from the back, into v_
+        size_t i = clean_, j = tmp_.size(), k = v_.size();
+        while (j > 0) v_[--k] = (i > 0 && v_[i - 1] > tmp_[j - 1]) ? v_[--i] : tmp_[--j];
         v_.erase(std::unique(v_.begin(), v_.end()), v_.end());
         clean_ = v_.size();
+        tmp_.clear();
     }
-    std::vector<V> v_;
-    size_t clean_ = 0;
+    size_t         batch_;
+    std::vector<V> v_, tmp_;
+    size_t         clean_ = 0;
 };
 
 template <int M, class Mask>
@@ -299,14 +317,15 @@ size_t column_dp(const Problem& P, int threads, size_t limit, const KeySink& sin
         };
         Layer<M> next;
         {
-            std::array<SortedSet<uint64_t>, M> per_track;
+            // the tracks' sets are filled together: they share the buffer
+            std::vector<SortedSet<uint64_t>> per_track(T, SortedSet<uint64_t>(P.buffer / T));
             each_successor([&](const State<M>& o){ for (int t = 0; t < T; t++) per_track[t].add(o[t]); });
             std::array<std::vector<uint64_t>, M> tables;
             for (int t = 0; t < T; t++) tables[t] = per_track[t].take();
             next.set_tracks(std::move(tables), T);
         }
         {
-            SortedSet<Code<M>> codes;
+            SortedSet<Code<M>> codes(P.buffer);
             each_successor([&](const State<M>& o){ codes.add(next.encode(o, T)); });
             next.codes = codes.take();
         }
@@ -480,13 +499,15 @@ size_t brute_force(const std::string& cipher, int kl, const Dictionary& d, int t
 } // namespace
 
 size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict, int threads,
-                 size_t limit, const KeySink& sink, SearchStats* stats, const std::vector<int>& prefix)
+                 size_t limit, const KeySink& sink, SearchStats* stats, const SearchOptions& opt)
 {
+    const std::vector<int>& prefix = opt.prefix;
     const int n = (int)cipher.size();
     if ((int)prefix.size() > key_len) throw std::invalid_argument("key prefix longer than the key");
     if (key_len <= 4)     // at most 33^4 = 1.2 million keys
         return brute_force(cipher, key_len, dict, threads, limit, sink, stats, prefix);
-    Problem P{cipher, dict, n, key_len, (n + key_len - 1) / key_len, {}, dict.alphabet.size(), prefix};
+    Problem P{cipher, dict, n, key_len, (n + key_len - 1) / key_len, {}, dict.alphabet.size(), prefix,
+              std::max<size_t>(opt.buffer, 1024)};
     for (int t = 0; t < P.T; t++) P.len.push_back(std::min(key_len, n - t * key_len));
     switch (P.T) {                       // n <= 25 and key_len >= 5: 2..5 tracks
         case 2:  return run<2>(P, threads, limit, sink, stats);
@@ -497,7 +518,7 @@ size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
 }
 
 std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
-                                int threads, size_t limit, SearchStats* stats, const std::vector<int>& prefix)
+                                int threads, size_t limit, SearchStats* stats, const SearchOptions& opt)
 {
     std::vector<uint64_t> keys;
     std::mutex mu;
@@ -505,7 +526,7 @@ std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Di
     find_keys(cipher, key_len, dict, threads, limit, [&](const uint64_t* k, size_t n){
         std::lock_guard<std::mutex> lock(mu);
         keys.insert(keys.end(), k, k + n);
-    }, &st, prefix);
+    }, &st, opt);
     if (stats) *stats = st;
     if (st.over_limit) keys.clear();
     return keys;

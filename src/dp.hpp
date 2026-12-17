@@ -22,23 +22,32 @@ struct SearchStats {
 // must be thread-safe; an exception it throws stops the search and is rethrown by find_keys.
 using KeySink = std::function<void(const uint64_t* keys, size_t n)>;
 
+struct SearchOptions {
+    // Fixed first key letters (letter indexes, at most key_len of them): only keys starting
+    // with them are searched.  The prefixes of one length split the key space, so searching
+    // each of them finds every key exactly once, in parts that need less memory.
+    std::vector<int> prefix;
+    // States collected before they are deduplicated while a column is built, for all tracks
+    // together: the extra memory of building a column is about 8-16 bytes each.  Smaller
+    // buffers save memory and deduplicate more often.
+    size_t buffer = 8'000'000;
+};
+
 // Every key of length key_len (1 <= key_len < cipher.size() <= 25) whose decryption splits
 // completely into dictionary words, each key exactly once and in no particular order, packed
 // with pack_key and handed to `sink`.  Key lengths <= 4 use a brute force over all
 // A^key_len keys; longer ones the column DP.  Returns the number of keys.  Once more than
 // `limit` keys are found it stops, sets stats->over_limit and returns 0; keys already handed
 // to the sink must then be discarded by the caller.
-// `prefix` (letter indexes, at most key_len of them) fixes the first key letters: only keys
-// starting with it are searched.  The prefixes of one length split the key space, so
-// searching each of them finds every key exactly once, in parts that need less memory.
+
 size_t find_keys(const std::string& cipher, int key_len, const Dictionary& dict, int threads,
                  size_t limit, const KeySink& sink, SearchStats* stats = nullptr,
-                 const std::vector<int>& prefix = {});
+                 const SearchOptions& opt = {});
 
 // The same, collected into a vector ({} when over the limit).
 std::vector<uint64_t> find_keys(const std::string& cipher, int key_len, const Dictionary& dict,
                                 int threads, size_t limit, SearchStats* stats = nullptr,
-                                const std::vector<int>& prefix = {});
+                                const SearchOptions& opt = {});
 
 // Run fn(i) for i in [0, n) on `threads` threads, handing out indexes in chunks.
 void parallel_for(size_t n, int threads, const std::function<void(size_t)>& fn);

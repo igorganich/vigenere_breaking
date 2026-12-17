@@ -322,6 +322,143 @@ IndexSummary build_index(const std::string& cipher, const Dictionary& dict, cons
     return sum;
 }
 
+bool better(const ScoredRecord& a, const ScoredRecord& b)
+{
+    return a.score != b.score ? a.score > b.score : a.record < b.record;
+}
+
+namespace {
+// Keep the best `top` in a heap whose front is the worst of them.
+void offer(std::vector<ScoredRecord>& heap, size_t top, const ScoredRecord& e)
+{
+    if (heap.size() < top) { heap.push_back(e); std::push_heap(heap.begin(), heap.end(), better); }
+    else if (better(e, heap.front())) {
+        std::pop_heap(heap.begin(), heap.end(), better);
+        heap.back() = e;
+        std::push_heap(heap.begin(), heap.end(), better);
+    }
+}
+} // namespace
+
+CrackSession::CrackSession(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
+                           size_t top, size_t buffer, int threads)
+    : cipher_(cipher), dict_(dict), model_(model), top_(std::max<size_t>(top, 1)), buffer_(buffer),
+      threads_(std::max(1, threads)), heaps_(13) {}
+
+std::vector<CrackUnit> CrackSession::plan(int max_key_length, int split_depth, std::vector<std::string>* notes) const
+{
+    const int n = (int)cipher_.size(), A = dict_.alphabet.size();
+    std::vector<CrackUnit> units;
+    for (int kl = 1; kl <= std::min({max_key_length, n - 1, 12}); kl++) {
+        bool repeats = true;
+        for (int i = 0; i + kl < n && repeats; i++) repeats = cipher_[i] == cipher_[i + kl];
+        if (repeats) {
+            if (notes) notes->push_back("key length " + std::to_string(kl) + " skipped: the ciphertext repeats with this period");
+            continue;
+        }
+        const int depth = kl >= 5 ? std::max(0, std::min(split_depth, kl)) : 0;   // brute force: no parts
+        size_t parts = 1;
+        for (int i = 0; i < depth; i++) parts *= (size_t)A;
+        for (size_t p = 0; p < parts; p++) units.push_back({kl, depth, p, parts});
+    }
+    return units;
+}
+
+CrackSession::UnitResult CrackSession::run(const CrackUnit& u, size_t limit)
+{
+    const int n = (int)cipher_.size(), A = dict_.alphabet.size(), kl = u.key_length;
+    SearchOptions so;
+    so.buffer = buffer_;
+    for (size_t i = 0, q = u.part; i < (size_t)u.depth; i++, q /= (size_t)A) so.prefix.push_back((int)(q % A));
+    UnitResult r;
+    std::mutex mu;
+    auto& heap = heaps_.at(kl);
+    r.found = find_keys(cipher_, kl, dict_, threads_, limit, [&](const uint64_t* k, size_t m){
+        std::vector<ScoredRecord> scored;
+        scored.reserve(m);
+        for (size_t i = 0; i < m; i++) {
+            const std::string key = unpack_key(k[i], kl, A);
+            if (expanded_period(key, n) != kl) continue;
+            scored.push_back({candidate_score(dict_, model_, vig_decrypt(cipher_, key, A), kl), make_record(key, A)});
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        r.kept += scored.size();
+        for (const auto& e : scored) offer(heap, top_, e);
+    }, &r.stats, so);
+    r.over = r.stats.over_limit;
+    return r;
+}
+
+void CrackSession::drop(int key_length) { std::vector<ScoredRecord>().swap(heaps_.at(key_length)); }
+
+std::vector<ScoredRecord> CrackSession::best(int key_length) const
+{
+    std::vector<ScoredRecord> v = heaps_.at(key_length);
+    std::sort(v.begin(), v.end(), better);
+    return v;
+}
+
+std::vector<Candidate> CrackSession::describe(const std::vector<uint64_t>& records) const
+{
+    const int A = dict_.alphabet.size();
+    std::vector<Candidate> out;
+    for (size_t r = 0; r < records.size(); r++) {
+        Candidate c;
+        c.rank  = r + 1;
+        c.key   = record_key(records[r], A);
+        c.plain = vig_decrypt(cipher_, c.key, A);
+        c.score = candidate_score(dict_, model_, c.plain, (int)c.key.size(), &c.words);
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+CrackResult crack_top(const std::string& cipher, const Dictionary& dict, const LanguageModel& model,
+                      const CrackOptions& opt)
+{
+    CrackResult res;
+    CrackSession session(cipher, dict, model, opt.top, opt.buffer, opt.threads);
+    const auto units = session.plan(opt.max_key_length, opt.split_depth, &res.summary.notes);
+    size_t total = 0;
+    for (size_t i = 0; i < units.size() && !res.stopped;) {
+        // One key length: its units in turn, until done or over the limit (then it is
+        // skipped as a whole, as in build_index).
+        const int kl = units[i].key_length;
+        const size_t room = opt.max_candidates - std::min(opt.max_candidates, total);
+        size_t found = 0, kept = 0;
+        bool over = false;
+        for (; i < units.size() && units[i].key_length == kl; i++) {
+            if (over || res.stopped) continue;
+            const auto r = session.run(units[i], room - std::min(room, found));
+            found += r.found; kept += r.kept; over = r.over;
+            if (opt.progress && !opt.progress(CrackProgress{kl, units[i].part + 1, units[i].parts, total + kept}))
+                res.stopped = true;
+        }
+        if (over) {
+            session.drop(kl);
+            res.summary.notes.push_back("key length " + std::to_string(kl) + " skipped: more than " +
+                                        std::to_string(room) + " candidates (too ambiguous to list)");
+            continue;
+        }
+        total += kept;
+        res.summary.per_key_length.push_back({kl, kept});
+    }
+    if (res.stopped) res.summary.notes.push_back("stopped before the search was complete");
+    res.summary.count = total;
+    // Merge the key lengths' lists.
+    std::vector<ScoredRecord> all;
+    for (const auto& [kl, c] : res.summary.per_key_length) {
+        const auto b = session.best(kl);
+        all.insert(all.end(), b.begin(), b.end());
+    }
+    std::sort(all.begin(), all.end(), better);
+    if (all.size() > std::max<size_t>(opt.top, 1)) all.resize(std::max<size_t>(opt.top, 1));
+    std::vector<uint64_t> records;
+    for (const auto& e : all) records.push_back(e.record);
+    res.best = session.describe(records);
+    return res;
+}
+
 IndexSummary rerank_index(const std::string& in, const std::string& out, const Dictionary& dict,
                           const LanguageModel& model, int threads, size_t sort_chunk)
 {
