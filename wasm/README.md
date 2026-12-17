@@ -2,8 +2,60 @@
 
 The search and the trigram ranking of `bin/vigenere crack`, compiled to WebAssembly to run in a
 browser, phones included. It keeps only the best candidates (`crack_top` in `src/index.cpp`), so
-it needs no index file and its memory does not grow with the number of candidates. GPT-2 is not
-included.
+it needs no index file and its memory does not grow with the number of candidates. GPT-2 can
+re-rank the best candidates afterwards, as an option.
+
+## Try it
+
+Everything runs on one computer, which serves the pages; any browser on it, or any phone or
+computer on the same network, can open them. Branch `wasm-poc`.
+
+**You need:** Linux or macOS with Docker (for Emscripten, nothing else to install), `make` and a
+C++17 compiler, Python 3, `openssl` and `curl`; about 6 GB of disk with all GPT-2 models.
+
+**1. Build** (once; the first run pulls the Emscripten image, about 1.5 GB):
+
+```bash
+git clone https://github.com/igorganich/vigenere_breaking.git
+cd vigenere_breaking
+git checkout wasm-poc
+make                          # native tools (bin/), used to make the GPT-2 files
+bash wasm/build.sh            # the search  -> wasm/web/vigenere.{js,wasm}
+bash wasm/build_gpt2.sh       # GPT-2       -> wasm/web/gpt2.{js,wasm}
+```
+
+**2. GPT-2 models** (optional: without them the search works and the re-ranking says there is
+no model). Each language downloads 550-670 MB from Hugging Face and writes about 920 MB:
+
+```bash
+bash tools/get_gpt2.sh        # English;  bash tools/get_gpt2.sh de  /  uk
+bash wasm/make_gpt2_models.sh # the browser files, for every language downloaded
+```
+
+**3. Serve:**
+
+```bash
+python3 wasm/serve.py         # this computer only: http://localhost:8765/wasm/web/index.html
+python3 wasm/serve.py --lan   # phones and other computers on the network, over HTTPS
+```
+
+The script prints the addresses to open. With `--lan` the certificate is self-signed: the
+browser warns once ("Advanced", then "Proceed"). HTTPS (or localhost) matters: only there can
+the page see the device's memory, to suggest workers and the GPT-2 model, and keep the model
+between visits. If a phone cannot connect, allow port 8443 in this computer's firewall (or
+pick another with `--port`). Ctrl+C stops the server.
+
+**What to open:**
+
+- `index.html`: any ciphertext (2-25 letters) in English, German or Ukrainian, with examples.
+  Search, then optionally "Re-rank with GPT-2".
+- `stress.html`: the hardest case the tool takes (25 letters, key lengths 1-12, 152 million
+  candidates). It suggests workers for the device; after the search and the GPT-2 step it
+  shows a report to copy and send back. On a desktop it takes a few minutes, on a phone 10-15;
+  keep the tab in front and the screen on.
+
+The pages suggest the number of workers, the GPT-2 model and how many candidates to re-rank;
+every choice can be changed before starting.
 
 ## How it fits a small machine
 
@@ -39,13 +91,12 @@ plaintext at rank 17, as on the desktop.
 The list is the same as the native one: `bash wasm/test.sh` compares the best candidates of the
 WebAssembly build (run in Node) with `bin/vigenere crack` for a ciphertext.
 
-## Building and running
+## Building and testing
 
 ```bash
 bash wasm/build.sh            # Emscripten in Docker → wasm/web/vigenere.{js,wasm}
 make && bash wasm/test.sh     # same best 50 as native (helloworld / secret, key lengths 1-7)
-python3 -m http.server 8765   # from the repository root, then open
-                              # http://localhost:8765/wasm/web/index.html
+python3 wasm/serve.py         # then http://localhost:8765/wasm/web/index.html
 ```
 
 The test page (`wasm/web/index.html`) loads the word list and tables of a language from `txt/`
@@ -56,8 +107,7 @@ module without workers, used by `wasm/test_node.js`.
 `wasm/web/stress.html` runs only the stress case (25 letters, key lengths 1-12) with a worker
 count and memory limit to choose, for trying phones: it shows the time, the memory and the rank
 of the true plaintext, and a short report to copy. To open it from a phone on the same network:
-`python3 -m http.server 8766 --bind 0.0.0.0` from the repository root, then
-`http://<this computer's address>:8766/wasm/web/stress.html`.
+`python3 wasm/serve.py --lan` (see [Try it](#try-it)).
 
 ## GPT-2 re-ranking (optional)
 

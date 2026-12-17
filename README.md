@@ -6,6 +6,8 @@ A C++ tool that breaks **ultra-short** Vigenère ciphertexts (2–25 letters) wi
 2. **Rank.** It scores every candidate (tens to hundreds of millions) with a word-trigram language model and stores them, best first, in an index file you can query by rank: the best 10, the millionth, or any range.
 3. **Rescore.** GPT-2, run inside the tool, reads the best 20,000 as whole sentences and reorders them by how much sense they make.
 
+A WebAssembly version runs the same search, ranking and GPT-2 step in a browser, phones included: see [wasm/README.md](wasm/README.md#try-it) to try it.
+
 On 84 realistic short phrases (messages, instructions, sayings), the true plaintext comes first in 96% of cases (measured with the previous 44,274-word list). On the hardest test, 25 letters with a 12-letter key and 152 million candidates, the trigram model alone puts it 17th behind fluent-looking word salad; GPT-2 puts it first:
 
 ```
