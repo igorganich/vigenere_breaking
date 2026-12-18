@@ -4,7 +4,7 @@
 // shortlist is reordered by  log P_GPT-2(sentence) - key length * ln A,  ties by trigram rank,
 // as `bin/vigenere crack` does.  The candidates past the shortlist keep the trigram order.
 //
-// Three model files (wasm/make_gpt2_models.sh), chosen by the device:
+// Three model files (make gpt2-models), chosen by the device:
 //   full   float32, the same scores as the desktop tool     about 500 MB
 //   16bit  scores within 0.01 nats: only near-ties swap      about 250 MB
 //   light  scores within about 1 nat: close ones can swap    about 170 MB
@@ -293,7 +293,7 @@
       const ok = dir && await fetch(`${this.opts.base}/${dir}/web/${MODELS['16bit'].file}`, {method: 'HEAD'})
         .then(r => r.ok, () => false);
       this.$('rr-start').disabled = !ok;
-      if (!ok) this.status(`No GPT-2 model for this language on this server (wasm/make_gpt2_models.sh writes them).`, true);
+      if (!ok) this.status(`No GPT-2 model for this language on this server (make gpt2-models writes them).`, true);
     }
 
     update() {

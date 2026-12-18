@@ -2,7 +2,7 @@
 // tests/test_gpt2.cpp, and optionally every sentence of a native rescoring (<index>.lm,
 // from `bin/vigenere rescore`), with the time it takes.
 //   node wasm/test_gpt2_node.js [MODEL [LM_FILE [TOLERANCE]]]
-// MODEL: models/gpt2 (the default) or a compact file (wasm/make_gpt2_models.sh); scores must
+// MODEL: models/gpt2 (the default) or a compact file (make gpt2-models); scores must
 // be within TOLERANCE nats of the native float32 ones (default 1e-3), and only candidates
 // that close may swap.  Run in the emsdk Docker image (Node), from the repository root.
 const fs = require('fs');

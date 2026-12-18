@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Serve the WebAssembly proof of concept (the repository root) to try it in a browser.
+make serve runs it in Docker with everything built; make serve-dev runs it on this checkout.
 
   python3 wasm/serve.py              this computer only: http://localhost:8765/wasm/web/
-  python3 wasm/serve.py --lan        also phones and computers on the same network, over HTTPS
-                                     with a self-signed certificate (the browser warns once)
+  python3 wasm/serve.py --lan auto   also phones and computers on the same network, over HTTPS
+                                     on port 8443 with a self-signed certificate (the browser
+                                     warns once); --lan IP names this computer's address
 
 Why HTTPS on the network: browsers give a page their full features only on a secure origin
 (HTTPS, or localhost). Without it the page cannot tell how much memory the device has (so it
@@ -13,7 +15,7 @@ visits (it is downloaded again every time).
 The certificate is made with openssl on first use, for this computer's address, and kept in
 wasm/.cert/ (not in git). Stop the server with Ctrl+C.
 """
-import argparse, functools, http.server, os, socket, ssl, subprocess, sys
+import argparse, functools, http.server, os, socket, ssl, subprocess, sys, threading
 
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -48,43 +50,48 @@ def certificate(ip):
 def check_build():
     missing = [f for f in ("wasm/web/vigenere.wasm", "wasm/web/gpt2.wasm") if not os.path.exists(os.path.join(ROOT, f))]
     if missing:
-        print("Not built yet: " + ", ".join(missing) + " (bash wasm/build.sh and bash wasm/build_gpt2.sh)",
+        print("Not built yet: " + ", ".join(missing) + " (make wasm)",
               file=sys.stderr)
     models = [d for d in ("gpt2", "gpt2-de", "gpt2-uk") if os.path.exists(os.path.join(ROOT, "models", d, "web", "gpt2-16bit.bin"))]
     print("GPT-2 models: " + (", ".join(models) if models else
-          "none (optional: tools/get_gpt2.sh [de|uk], then bash wasm/make_gpt2_models.sh)"))
+          "none (optional: make gpt2-models)"))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lan", action="store_true", help="serve over HTTPS to the local network")
-    ap.add_argument("--port", type=int, help="port (default 8765, or 8443 with --lan)")
+    ap.add_argument("--port", type=int, default=8765, help="HTTP port (default 8765)")
+    ap.add_argument("--bind", default="127.0.0.1",
+                    help="HTTP address to listen on (default 127.0.0.1; 0.0.0.0 in Docker)")
+    ap.add_argument("--lan", metavar="IP", help="also serve over HTTPS to the local network, for this "
+                    "computer's address IP (auto: found from the network interface)")
+    ap.add_argument("--https-port", type=int, default=8443, help="HTTPS port (default 8443)")
     args = ap.parse_args()
-    port = args.port or (8443 if args.lan else 8765)
 
     check_build()
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a):                  # one line per file is too much
             pass
     handler = functools.partial(Quiet, directory=ROOT)
+    servers = [http.server.ThreadingHTTPServer((args.bind, args.port), handler)]
+    pages = [("In a browser on this computer:", f"http://localhost:{args.port}/wasm/web")]
     if args.lan:
-        ip = lan_address()
-        server = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+        ip = lan_address() if args.lan == "auto" else args.lan
+        https = http.server.ThreadingHTTPServer(("0.0.0.0", args.https_port), handler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(*certificate(ip))
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
-        base = f"https://{ip}:{port}/wasm/web"
-        print("On a phone or another computer on this network (accept the certificate warning once:")
-        print("\"Advanced\", then \"Proceed\"):")
-    else:
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-        base = f"http://localhost:{port}/wasm/web"
-        print("In a browser on this computer:")
-    print(f"  {base}/index.html     test page: any ciphertext, English, German, Ukrainian")
-    print(f"  {base}/stress.html    stress test: the hardest case, with a report to send back")
+        https.socket = ctx.wrap_socket(https.socket, server_side=True)
+        servers.append(https)
+        pages.append(("On a phone or another computer on this network (accept the certificate "
+                      "warning once: \"Advanced\", then \"Proceed\"):", f"https://{ip}:{args.https_port}/wasm/web"))
+    for title, base in pages:
+        print(title)
+        print(f"  {base}/index.html     test page: any ciphertext, English, German, Ukrainian")
+        print(f"  {base}/stress.html    stress test: the hardest case, with a report to send back")
     print("Ctrl+C stops the server.")
+    for s in servers[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
     try:
-        server.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
 

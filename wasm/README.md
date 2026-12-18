@@ -10,40 +10,30 @@ re-rank the best candidates afterwards, as an option.
 Everything runs on one computer, which serves the pages; any browser on it, or any phone or
 computer on the same network, can open them. Branch `wasm-poc`.
 
-**You need:** Linux or macOS with Docker (for Emscripten, nothing else to install), `make` and a
-C++17 compiler, Python 3, `openssl` and `curl`; about 6 GB of disk with all GPT-2 models.
-
-**1. Build** (once; the first run pulls the Emscripten image, about 1.5 GB):
+**You need:** Docker and `make`, nothing else: the build runs in Docker (`Dockerfile`). About
+8 GB of disk for the image and Docker's build cache with all three GPT-2 models.
 
 ```bash
 git clone https://github.com/igorganich/vigenere_breaking.git
 cd vigenere_breaking
 git checkout wasm-poc
-make                          # native tools (bin/), used to make the GPT-2 files
-bash wasm/build.sh            # the search  -> wasm/web/vigenere.{js,wasm}
-bash wasm/build_gpt2.sh       # GPT-2       -> wasm/web/gpt2.{js,wasm}
+make serve
 ```
 
-**2. GPT-2 models** (optional: without them the search works and the re-ranking says there is
-no model). Each language downloads 550-670 MB from Hugging Face and writes about 920 MB:
+`make serve` builds one image with everything and serves it. The first time it pulls
+Emscripten (about 1.5 GB) and downloads GPT-2 from Hugging Face for English, German and
+Ukrainian (550-670 MB each); `make serve LANGS=en` takes English only (any of `en de uk`).
+Later runs reuse Docker's cache and start in seconds. It prints the addresses to open:
 
-```bash
-bash tools/get_gpt2.sh        # English;  bash tools/get_gpt2.sh de  /  uk
-bash wasm/make_gpt2_models.sh # the browser files, for every language downloaded
-```
+- `http://localhost:8765/wasm/web/index.html` in a browser on this computer;
+- `https://<this computer's address>:8443/wasm/web/index.html` on a phone or another computer
+  on the same network. The certificate is self-signed: the browser warns once ("Advanced",
+  then "Proceed"); it is kept in a Docker volume, so it stays the same between runs.
 
-**3. Serve:**
-
-```bash
-python3 wasm/serve.py         # this computer only: http://localhost:8765/wasm/web/index.html
-python3 wasm/serve.py --lan   # phones and other computers on the network, over HTTPS
-```
-
-The script prints the addresses to open. With `--lan` the certificate is self-signed: the
-browser warns once ("Advanced", then "Proceed"). HTTPS (or localhost) matters: only there can
-the page see the device's memory, to suggest workers and the GPT-2 model, and keep the model
-between visits. If a phone cannot connect, allow port 8443 in this computer's firewall (or
-pick another with `--port`). Ctrl+C stops the server.
+HTTPS (or localhost) matters: only there can the page see the device's memory, to suggest
+workers and the GPT-2 model, and keep the model between visits. If a phone cannot connect,
+allow port 8443 in this computer's firewall. The address is found from the network
+interface; if it is the wrong one, `make serve LAN_IP=192.168.1.20`. Ctrl+C stops the server.
 
 **What to open:**
 
@@ -88,15 +78,19 @@ phone (8 cores, Chrome 159) with 2 workers: 15 minutes and 373 MB in all; with 4
 fast cores add little). All three found the same 152 million candidates and put the true
 plaintext at rank 17, as on the desktop.
 
-The list is the same as the native one: `bash wasm/test.sh` compares the best candidates of the
+The list is the same as the native one: `make wasm-test` compares the best candidates of the
 WebAssembly build (run in Node) with `bin/vigenere crack` for a ciphertext.
 
 ## Building and testing
 
+Without the image, on this checkout (needs Docker for Emscripten, a C++17 compiler, Python 3,
+`openssl` and `curl`):
+
 ```bash
-bash wasm/build.sh            # Emscripten in Docker → wasm/web/vigenere.{js,wasm}
-make && bash wasm/test.sh     # same best 50 as native (helloworld / secret, key lengths 1-7)
-python3 wasm/serve.py         # then http://localhost:8765/wasm/web/index.html
+make wasm                     # Emscripten in Docker → wasm/web/{vigenere,gpt2}.{js,wasm}
+make gpt2-models              # GPT-2 files for the browser (LANGS="en de uk" by default)
+make wasm-test                # same best 50 as native (helloworld / secret, key lengths 1-7)
+make serve-dev                # serve this checkout: localhost over HTTP, the network over HTTPS
 ```
 
 The test page (`wasm/web/index.html`) loads the word list and tables of a language from `txt/`
@@ -106,8 +100,8 @@ module without workers, used by `wasm/test_node.js`.
 
 `wasm/web/stress.html` runs only the stress case (25 letters, key lengths 1-12) with a worker
 count and memory limit to choose, for trying phones: it shows the time, the memory and the rank
-of the true plaintext, and a short report to copy. To open it from a phone on the same network:
-`python3 wasm/serve.py --lan` (see [Try it](#try-it)).
+of the true plaintext, and a short report to copy. To open it from a phone on the same network,
+see [Try it](#try-it).
 
 ## GPT-2 re-ranking (optional)
 
@@ -117,12 +111,12 @@ from `lm_sentence`, which `describe` now returns) and the shortlist is ordered b
 log P_GPT-2(sentence) - key length * ln A, ties by trigram rank; the rest keep the trigram
 order. The search workers are closed first, to free their memory.
 
-- **Its own module.** `src/gpt2.cpp` builds to `wasm/web/gpt2.{js,wasm}` (`bash
-  wasm/build_gpt2.sh`), with a WebAssembly SIMD matrix kernel next to the AVX2 one. The page
+- **Its own module.** `src/gpt2.cpp` builds to `wasm/web/gpt2.{js,wasm}` (`make
+  wasm`), with a WebAssembly SIMD matrix kernel next to the AVX2 one. The page
   loads it only for the re-ranking, in workers (`gpt2_worker.js`, driven by `rerank.js`), each
   with its own copy of the model.
-- **Compact model files.** `bash wasm/make_gpt2_models.sh [en|de|uk]` (after
-  `tools/get_gpt2.sh [de|uk]`) writes three files per language to `models/<gpt2 dir>/web/` with
+- **Compact model files.** `make gpt2-models [LANGS="en de uk"]` downloads GPT-2
+  (`tools/get_gpt2.sh`) and writes three files per language to `models/<gpt2 dir>/web/` with
   `bin/gpt2_compact`: the weight matrices already in
   panels, the token embeddings once (they were held twice: as read and packed for the output
   layer, also natively), read in place from one block of memory that the download is streamed

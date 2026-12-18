@@ -1,0 +1,13 @@
+.git
+.claude
+bin/*
+models
+**/*.idx
+tests/last_run.log
+wasm/.emcache
+wasm/.cert
+wasm/web/vigenere.js
+wasm/web/vigenere.wasm
+wasm/web/gpt2.js
+wasm/web/gpt2.wasm
+**/__pycache__

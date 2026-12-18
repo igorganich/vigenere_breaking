@@ -2,7 +2,7 @@
 # Check the WebAssembly build against the native binary: the best TOP candidates (key and
 # score) of a ciphertext must be the same, searched in 676 parts per key length in WebAssembly.
 #   bash wasm/test.sh [LANG PLAINTEXT KEY MAX_KEY_LENGTH TOP]
-# Needs bin/vigenere (make) and wasm/web/vigenere.js (bash wasm/build.sh); runs Node in Docker.
+# make wasm-test builds what it needs (bin/vigenere, wasm/web/vigenere.js); runs Node in Docker.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LANG_=${1:-en} PLAIN=${2:-helloworld} KEY=${3:-secret} MAXKL=${4:-7} TOP=${5:-50}
