@@ -8,7 +8,7 @@ re-rank the best candidates afterwards, as an option.
 ## Try it
 
 Everything runs on one computer, which serves the pages; any browser on it, or any phone or
-computer on the same network, can open them. Branch `wasm-poc`.
+computer on the same network, can open them.
 
 **You need:** Docker and `make`, nothing else: the build runs in Docker (`Dockerfile`). About
 8 GB of disk for the image and Docker's build cache with all three GPT-2 models.
@@ -16,7 +16,6 @@ computer on the same network, can open them. Branch `wasm-poc`.
 ```bash
 git clone https://github.com/igorganich/vigenere_breaking.git
 cd vigenere_breaking
-git checkout wasm-poc
 make serve
 ```
 

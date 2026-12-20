@@ -314,6 +314,21 @@ bin/vigenere rescore run.idx --ranks ranks.txt --scores scores.tsv --print 20
 
 Rescores any chosen candidates instead: those at the trigram ranks listed in `ranks.txt` (one per line, any order), for example every candidate containing a certain word. Scores are appended to `scores.tsv` (`rank`, `key`, `score`, `sentence`, tab-separated) after every batch of 20,000, with progress and the time left on stderr; running the same command again skips the ranks already scored, so a long run can be interrupted and resumed. At the end the best `--print` of all scores in the file are printed. GPT-2 reads about 70–110 sentences per second on 20 threads, so a million candidates take 3–4 hours.
 
+### 5.9 Browser version (WebAssembly)
+
+The same search, trigram ranking and GPT-2 step also run in a browser, phones included, as a
+proof of concept for a web version. One computer builds and serves it; it needs only Docker
+and `make`:
+
+```bash
+make serve                # build everything in Docker and serve it (LANGS=en: English GPT-2 only)
+```
+
+It prints the addresses to open: `http://localhost:8765/wasm/web/index.html` on this computer,
+and an `https://` address on port 8443 for phones and other computers on the same network
+(self-signed certificate: the browser warns once). See [wasm/README.md](wasm/README.md#try-it)
+for what the pages do, building without Docker, and how the search fits a phone's memory.
+
 ---
 
 ## 6. The Index File

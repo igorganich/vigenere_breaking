@@ -3,3 +3,4 @@ tests/last_run.log
 *.idx
 models/
 __pycache__/
+.claude/
